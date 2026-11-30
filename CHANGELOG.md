@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.23.2](https://github.com/sondresjolyst/garge-api/compare/v2.23.1...v2.23.2) (2026-11-30)
+
+
+### Dependencies
+
+* **docker:** update mcr.microsoft.com/dotnet/aspnet from bc0d665 to ca396ec ([9a5772c](https://github.com/sondresjolyst/garge-api/commit/9a5772cb4dc871281b4376eed0fae80fe26469ae))
+* **docker:** update mcr.microsoft.com/dotnet/sdk from 65f3c7c to 2794448 ([9a5772c](https://github.com/sondresjolyst/garge-api/commit/9a5772cb4dc871281b4376eed0fae80fe26469ae))
+
 ## [2.23.1](https://github.com/sondresjolyst/garge-api/compare/v2.23.0...v2.23.1) (2026-11-22)
 
 
