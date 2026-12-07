@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.23.2](https://github.com/sondresjolyst/garge-api/compare/v2.23.1...v2.23.2) (2026-12-06)
+
+
+### Dependencies
+
+* **docker:** update mcr.microsoft.com/dotnet/aspnet from bc0d665 to ca396ec ([9a5772c](https://github.com/sondresjolyst/garge-api/commit/9a5772cb4dc871281b4376eed0fae80fe26469ae))
+* **docker:** update mcr.microsoft.com/dotnet/aspnet from ca396ec to 529e320 ([b217ace](https://github.com/sondresjolyst/garge-api/commit/b217ace25a1c347ec7c70ced2d9346ba8c7a2b58))
+* **docker:** update mcr.microsoft.com/dotnet/sdk from 2794448 to df45bb8 ([b217ace](https://github.com/sondresjolyst/garge-api/commit/b217ace25a1c347ec7c70ced2d9346ba8c7a2b58))
+* **docker:** update mcr.microsoft.com/dotnet/sdk from 65f3c7c to 2794448 ([9a5772c](https://github.com/sondresjolyst/garge-api/commit/9a5772cb4dc871281b4376eed0fae80fe26469ae))
+* **nuget:** update SjolystInnovation.AppKit.Auth from 2.0.0 to 2.1.0 ([b437df2](https://github.com/sondresjolyst/garge-api/commit/b437df2de50d45855c90d89eae981ef373268cf1))
+* **nuget:** update SjolystInnovation.AppKit.Vipps from 2.0.0 to 2.1.0 ([b437df2](https://github.com/sondresjolyst/garge-api/commit/b437df2de50d45855c90d89eae981ef373268cf1))
+
 ## [2.23.1](https://github.com/sondresjolyst/garge-api/compare/v2.23.0...v2.23.1) (2026-11-22)
 
 
