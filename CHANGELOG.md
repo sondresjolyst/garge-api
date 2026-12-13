@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.23.3](https://github.com/sondresjolyst/garge-api/compare/v2.23.2...v2.23.3) (2026-12-13)
+
+
+### Dependencies
+
+* **docker:** update mcr.microsoft.com/dotnet/aspnet from 529e320 to ec42ae2 ([e89c142](https://github.com/sondresjolyst/garge-api/commit/e89c1423e6f9df9ab89ca4e59e5fa9b22610785b))
+* **docker:** update mcr.microsoft.com/dotnet/sdk from df45bb8 to 6a14ece ([e89c142](https://github.com/sondresjolyst/garge-api/commit/e89c1423e6f9df9ab89ca4e59e5fa9b22610785b))
+* **nuget:** update microsoft packages to 11.0.1 ([#591](https://github.com/sondresjolyst/garge-api/issues/591)) ([2f9a074](https://github.com/sondresjolyst/garge-api/commit/2f9a074e3dcee725a4332049a83888ce238b65c6))
+* **nuget:** update Serilog.AspNetCore from 11.0.0 to 11.0.1 ([dd7845a](https://github.com/sondresjolyst/garge-api/commit/dd7845a4525c80deb64a8cf3085090568d241870))
+* **nuget:** update Serilog.Sinks.Console from 6.1.1 to 6.1.2 ([dd7845a](https://github.com/sondresjolyst/garge-api/commit/dd7845a4525c80deb64a8cf3085090568d241870))
+* **nuget:** update System.IdentityModel.Tokens.Jwt from 8.23.0 to 8.25.0 ([dd7845a](https://github.com/sondresjolyst/garge-api/commit/dd7845a4525c80deb64a8cf3085090568d241870))
+* **nuget:** update xunit.v3 from 4.0.3 to 4.0.4 ([dd7845a](https://github.com/sondresjolyst/garge-api/commit/dd7845a4525c80deb64a8cf3085090568d241870))
+
 ## [2.23.2](https://github.com/sondresjolyst/garge-api/compare/v2.23.1...v2.23.2) (2026-12-06)
 
 
