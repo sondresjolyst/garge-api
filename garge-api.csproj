@@ -35,8 +35,8 @@
     </PackageReference>
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="11.0.0" />
-    <PackageReference Include="Serilog.AspNetCore" Version="11.0.0" />
-    <PackageReference Include="Serilog.Sinks.Console" Version="6.1.1" />
+    <PackageReference Include="Serilog.AspNetCore" Version="11.0.1" />
+    <PackageReference Include="Serilog.Sinks.Console" Version="6.1.2" />
     <PackageReference Include="SjolystInnovation.AppKit.AdminStats" Version="2.0.0" />
     <PackageReference Include="SjolystInnovation.AppKit.Auth" Version="2.1.0" />
     <PackageReference Include="SjolystInnovation.AppKit.Email" Version="2.0.0" />
@@ -47,7 +47,7 @@
     <PackageReference Include="SjolystInnovation.AppKit.VatThreshold" Version="2.0.0" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="11.0.1" />
     <PackageReference Include="Swashbuckle.AspNetCore.Annotations" Version="11.0.1" />
-    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.23.0" />
+    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.25.0" />
   </ItemGroup>
 
 
