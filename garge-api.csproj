@@ -21,15 +21,15 @@
   <ItemGroup>
     <PackageReference Include="Mapster" Version="10.0.14" />
     <PackageReference Include="Mapster.DependencyInjection" Version="10.0.14" />
-    <PackageReference Include="Microsoft.AspNetCore.DataProtection.EntityFrameworkCore" Version="11.0.0" />
-    <PackageReference Include="Microsoft.AspNetCore.Identity.EntityFrameworkCore" Version="11.0.0" />
-    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="11.0.0" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="11.0.0" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="11.0.0">
+    <PackageReference Include="Microsoft.AspNetCore.DataProtection.EntityFrameworkCore" Version="11.0.1" />
+    <PackageReference Include="Microsoft.AspNetCore.Identity.EntityFrameworkCore" Version="11.0.1" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="11.0.1" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="11.0.1" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="11.0.1">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Tools" Version="11.0.0">
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Tools" Version="11.0.1">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
@@ -37,13 +37,13 @@
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="11.0.0" />
     <PackageReference Include="Serilog.AspNetCore" Version="11.0.1" />
     <PackageReference Include="Serilog.Sinks.Console" Version="6.1.2" />
-    <PackageReference Include="SjolystInnovation.AppKit.AdminStats" Version="2.0.0" />
-    <PackageReference Include="SjolystInnovation.AppKit.Auth" Version="2.1.0" />
+    <PackageReference Include="SjolystInnovation.AppKit.AdminStats" Version="2.0.1" />
+    <PackageReference Include="SjolystInnovation.AppKit.Auth" Version="2.2.0" />
     <PackageReference Include="SjolystInnovation.AppKit.Email" Version="2.0.0" />
-    <PackageReference Include="SjolystInnovation.AppKit.Hosting" Version="2.0.0" />
-    <PackageReference Include="SjolystInnovation.AppKit.Pdf" Version="2.0.0" />
-    <PackageReference Include="SjolystInnovation.AppKit.SiteSettings" Version="2.0.0" />
-    <PackageReference Include="SjolystInnovation.AppKit.Vipps" Version="2.1.0" />
+    <PackageReference Include="SjolystInnovation.AppKit.Hosting" Version="2.0.1" />
+    <PackageReference Include="SjolystInnovation.AppKit.Pdf" Version="2.0.1" />
+    <PackageReference Include="SjolystInnovation.AppKit.SiteSettings" Version="2.1.0" />
+    <PackageReference Include="SjolystInnovation.AppKit.Vipps" Version="2.2.0" />
     <PackageReference Include="SjolystInnovation.AppKit.VatThreshold" Version="2.0.0" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="11.0.1" />
     <PackageReference Include="Swashbuckle.AspNetCore.Annotations" Version="11.0.1" />
