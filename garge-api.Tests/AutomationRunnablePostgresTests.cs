@@ -165,6 +165,16 @@ public class AutomationRunnablePostgresTests : ControllerTestBase
 
             Assert.IsType<OkObjectResult>(await sensors.ActivateSensor(2));
             Assert.Equal(1, await FeedCountAsync());
+
+            // A timer started while the rule could run stays in the feed until the operator clears it.
+            var rule = await db.AutomationRules.SingleAsync(ct);
+            rule.TimerDurationHours = 2;
+            rule.TimerActivatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+            Assert.IsType<OkObjectResult>(await sensors.SuspendSensor(1));
+            Assert.Equal(1, await FeedCountAsync());
+            Assert.IsType<NoContentResult>(await CreateAutomationController(db, isAdmin: true).TimerClear(rule.Id));
+            Assert.Equal(0, await FeedCountAsync());
         }
         finally
         {

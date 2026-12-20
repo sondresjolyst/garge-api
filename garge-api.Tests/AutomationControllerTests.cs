@@ -967,4 +967,31 @@ public class AutomationControllerTests : ControllerTestBase
         Assert.IsType<ConflictObjectResult>(await controller.TimerStart(stopped.Id));
         Assert.Null(db.AutomationRules.Single(r => r.Id == stopped.Id).TimerActivatedAt);
     }
+
+    [Fact]
+    public async Task AdminFeed_TimerRunningWhenTheSensorIsTurnedOff_StaysUntilTheOperatorClearsIt()
+    {
+        // Rule 9 is timed and its timer started while it could run. A stale timer on an untimed rule never counts.
+        var db = SeedTwoRulesOfOneOwner();
+        var timed = db.AutomationRules.Single(r => r.SensorId == 9);
+        timed.TimerDurationHours = 2;
+        AddSensor(db, "user-1", 7, "hub-7");
+        var untimed = MakeRule(targetId: 10, sensorId: 7);
+        untimed.TimerActivatedAt = DateTime.UtcNow;
+        db.AutomationRules.Add(untimed);
+        db.SaveChanges();
+        Assert.IsType<NoContentResult>(await CreateAutomationController(db).TimerStart(timed.Id));
+        var operatorController = CreateControllerInRole(db, RoleNames.AutomationAdmin);
+        // While it can run, the rule is listed once.
+        Assert.Equal(new[] { 5, 7, 9 }, (await ListAsync(operatorController)).Select(r => r.SensorId).OrderBy(x => x));
+        TurnOff(db, "user-1", 9);
+        TurnOff(db, "user-1", 7);
+
+        var feed = await ListAsync(operatorController);
+
+        Assert.Equal(new[] { (5, true), (9, false) }, feed.Select(r => (r.SensorId, r.Runnable)).OrderBy(x => x.SensorId));
+        Assert.IsType<ConflictObjectResult>(await operatorController.TimerStart(timed.Id));
+        Assert.IsType<NoContentResult>(await operatorController.TimerClear(timed.Id));
+        Assert.Equal(new[] { 5 }, (await ListAsync(operatorController)).Select(r => r.SensorId));
+    }
 }
