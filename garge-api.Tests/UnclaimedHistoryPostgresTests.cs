@@ -431,6 +431,10 @@ public class UnclaimedHistoryPostgresTests
 
             Assert.Equal(0, await RunJobAsync(db));
             Assert.Equal(2, await db.SensorData.CountAsync(Ct));
+
+            // The server drops a closed session's locks a moment after the close returns, so this unlocks first.
+            command.CommandText = $"SELECT pg_advisory_unlock({UnclaimedHistoryAnonymizationService.LockKey})";
+            await command.ExecuteScalarAsync(Ct);
         }
 
         Assert.Equal(1, await RunJobAsync(db));
