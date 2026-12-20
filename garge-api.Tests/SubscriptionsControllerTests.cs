@@ -2069,4 +2069,44 @@ public class SubscriptionsControllerTests : ControllerTestBase
         notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription",
             It.Is<string>(m => m.Contains($"subscription #{sub.Id}") && m.Contains("Refunding it failed")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
     }
+
+    [Fact]
+    public async Task Initiate_TwoCreatesWithNoKnownOutcome_StillLetTheNextSubscriptionBeSaved_OnPostgres()
+    {
+        // The in-memory provider ignores unique indexes, so this runs on Postgres. Set GARGE_TEST_POSTGRES to a
+        // connection string to run it. It works in a database of its own and drops it afterwards.
+        var connectionString = Environment.GetEnvironmentVariable("GARGE_TEST_POSTGRES");
+        Assert.SkipWhen(string.IsNullOrEmpty(connectionString), "GARGE_TEST_POSTGRES is not set.");
+        var ct = TestContext.Current.CancellationToken;
+        var builder = new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { Database = "garge_test_" + Guid.NewGuid().ToString("N") };
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(builder.ConnectionString).Options;
+        await using var db = new ApplicationDbContext(options);
+        await db.Database.MigrateAsync(ct);
+        try
+        {
+            foreach (var id in new[] { "user-1", "user-2", "user-3" })
+                db.Users.Add(new User { Id = id, UserName = id, Email = $"{id}@x", FirstName = "F", LastName = "L" });
+            db.Products.Add(MakePrimaryProduct());
+            await db.SaveChangesAsync(ct);
+            var lost = () => new VippsApiException("bad gateway", null, System.Net.HttpStatusCode.BadGateway);
+
+            foreach (var userId in new[] { "user-1", "user-2" })
+            {
+                var failing = CreateThrows(lost(), lost());
+                var failed = await CreateController(db, userId, vipps: failing).InitiateSubscription(
+                    new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+                Assert.Equal(502, Assert.IsType<ObjectResult>(failed).StatusCode);
+            }
+            var result = await CreateController(db, "user-3", vipps: CreateThrows([null])).InitiateSubscription(
+                new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+
+            Assert.IsType<OkObjectResult>(result);
+            var rows = await db.Subscriptions.AsNoTracking().OrderBy(s => s.Id).ToListAsync(ct);
+            Assert.Equal(["", "", "agr_new"], rows.Select(s => s.VippsAgreementId));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync(ct);
+        }
+    }
 }

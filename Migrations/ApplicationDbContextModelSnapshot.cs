@@ -2077,7 +2077,8 @@ namespace garge_api.Migrations
                     b.HasIndex("ProductId");
 
                     b.HasIndex("VippsAgreementId")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("\"VippsAgreementId\" <> ''");
 
                     b.HasIndex("UserId", "Status");
 
