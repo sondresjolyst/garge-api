@@ -3,6 +3,7 @@ using garge_api.Hubs;
 using garge_api.Models;
 using garge_api.Models.Admin;
 using garge_api.Models.Automation;
+using garge_api.Models.Mqtt;
 using garge_api.Models.Sensor;
 using garge_api.Models.Switch;
 using garge_api.Services;
@@ -30,8 +31,13 @@ internal static class SecurityTestData
             ParentName = device,
         }).Entity;
 
-    public static void AddSocket(ApplicationDbContext db, int id = SocketId, string type = SwitchTypes.Socket) =>
-        db.Switches.Add(new Switch { Id = id, Name = $"wiz_SOCKET_{id}", Type = type, Role = "switch" });
+    /// <summary>A socket discovered by <paramref name="discoveredBy"/>, the test device by default.</summary>
+    public static void AddSocket(ApplicationDbContext db, int id = SocketId, string type = SwitchTypes.Socket, string discoveredBy = Device)
+    {
+        var name = $"wiz_SOCKET_{id}";
+        db.Switches.Add(new Switch { Id = id, Name = name, Type = type, Role = "switch" });
+        db.DiscoveredDevices.Add(new DiscoveredDevice { DiscoveredBy = discoveredBy, Target = name, Type = type, Timestamp = DateTime.UtcNow });
+    }
 
     public static AutomationRule AddChargingRule(
         ApplicationDbContext db, int sensorId = SensorId, int targetId = SocketId,

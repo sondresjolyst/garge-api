@@ -29,7 +29,7 @@ public class SensorControllerCreateTests : ControllerTestBase
             db, MockMapper.Object,
             NullLogger<SensorController>.Instance,
             ownership, hub.Object, capacity,
-            new PermissionService(db), Mock.Of<ISecurityModeService>());
+            new PermissionService(db), Mock.Of<ISecurityModeService>(), Mock.Of<IAutomationRuleReconciler>());
         controller.ControllerContext = MakeControllerContext("admin-1", isAdmin: true);
         return controller;
     }

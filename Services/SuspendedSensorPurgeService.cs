@@ -37,7 +37,8 @@ namespace garge_api.Services
                     var anonymizer = scope.ServiceProvider.GetRequiredService<IAnonymizationService>();
                     var ownership = scope.ServiceProvider.GetRequiredService<IDeviceOwnershipService>();
                     var capacity = scope.ServiceProvider.GetRequiredService<ISubscriptionCapacityService>();
-                    var purged = await PurgeExpiredAsync(db, anonymizer, ownership, capacity, Retention, stoppingToken);
+                    var rules = scope.ServiceProvider.GetRequiredService<IAutomationRuleReconciler>();
+                    var purged = await PurgeExpiredAsync(db, anonymizer, ownership, capacity, rules, Retention, stoppingToken);
                     if (purged > 0)
                         _logger.LogInformation("Purged {Count} sensors suspended beyond the {Days}-day cap", purged, Retention.TotalDays);
                 }
@@ -63,6 +64,7 @@ namespace garge_api.Services
             IAnonymizationService anonymizer,
             IDeviceOwnershipService ownership,
             ISubscriptionCapacityService capacity,
+            IAutomationRuleReconciler rules,
             TimeSpan retention,
             CancellationToken ct = default)
         {
@@ -109,6 +111,8 @@ namespace garge_api.Services
                 await db.SaveChangesAsync(ct);
 
                 ownership.InvalidateSensor(item.SensorId);
+                // The owner no longer edits this sensor, so rules that relied on that stop running.
+                await rules.ReconcileRulesTouchingAsync([item.SensorId], ct);
                 purged++;
             }
 

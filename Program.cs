@@ -100,9 +100,13 @@ namespace garge_api
             builder.Services.AddAppKitVerificationEmails<User>();
             builder.Services.AddScoped<IUserRolesChangedHandler<User>, SecurityRoleSync>();
             builder.Services.AddAppKitAccounts<User, ApplicationDbContext>(o => o.AdminRole = RoleNames.Admin);
+            builder.Services.AddScoped<IAutomationRuleReconciler, AutomationRuleReconciler>();
+            builder.Services.AddScoped<AccountRuleReconcile>();
+            builder.Services.AddScoped<IAccountDataEraser<User>>(sp => sp.GetRequiredService<AccountRuleReconcile>());
             builder.Services.AddScoped<IAccountDataEraser<User>, AccountDataEraser>();
             builder.Services.AddScoped<IAccountDeletedHandler<User>, AccountHubDisconnect>();
             builder.Services.AddScoped<IAccountDeletedHandler<User>, AccountSubscriptionStop>();
+            builder.Services.AddScoped<IAccountDeletedHandler<User>>(sp => sp.GetRequiredService<AccountRuleReconcile>());
             builder.Services.AddAppKitAuth<ApplicationDbContext>(builder.Configuration.GetSection("Jwt"));
             builder.Services.AddProblemDetails();
             builder.Services.AddEndpointsApiExplorer();

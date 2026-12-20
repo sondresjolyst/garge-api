@@ -62,7 +62,11 @@ namespace garge_api.Controllers
             var totalUsers = await _userManager.Users.CountAsync(u => !u.IsDeleted);
             var totalSensors = await _context.Sensors.CountAsync();
             var totalSwitches = await _context.Switches.CountAsync();
-            var activeAutomations = await _context.AutomationRules.CountAsync(r => r.IsEnabled);
+            // Counts the enabled rules that can run, the set the operator acts on.
+            var activeAutomations = await _context.AutomationRules
+                .Where(r => r.IsEnabled)
+                .WhereRunnable(_context)
+                .CountAsync();
 
             var orderQuery = _context.Orders.Where(o => o.IsTest == test);
             var subQuery = _context.Subscriptions.Where(s => s.IsTest == test);
