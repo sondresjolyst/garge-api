@@ -994,4 +994,48 @@ public class AutomationControllerTests : ControllerTestBase
         Assert.IsType<NoContentResult>(await operatorController.TimerClear(timed.Id));
         Assert.Equal(new[] { 5 }, (await ListAsync(operatorController)).Select(r => r.SensorId));
     }
+
+    private static void RunTimer(AutomationRule rule, DateTime startedAt)
+    {
+        rule.TimerDurationHours = 2;
+        rule.TimerActivatedAt = startedAt;
+    }
+
+    [Fact]
+    public async Task AdminFeed_ExpiredTimerOnATurnedOffSensor_StaysSoTheOperatorTurnsTheSocketOff()
+    {
+        var db = SeedTwoRulesOfOneOwner();
+        RunTimer(db.AutomationRules.Single(r => r.SensorId == 9), DateTime.UtcNow.AddHours(-3));
+        db.SaveChanges();
+        TurnOff(db, "user-1", 9);
+
+        var feed = await ListAsync(CreateControllerInRole(db, RoleNames.AutomationAdmin));
+
+        Assert.Equal(new[] { (5, true), (9, false) }, feed.Select(r => (r.SensorId, r.Runnable)).OrderBy(x => x.SensorId));
+    }
+
+    [Fact]
+    public async Task AdminFeed_TimerOnARuleWhoseShareWasRemoved_IsLeftOut()
+    {
+        var db = SeedRuleAfterShareRemoved(out var rule);
+        RunTimer(rule, DateTime.UtcNow);
+        db.SaveChanges();
+
+        Assert.Empty(await ListAsync(CreateControllerInRole(db, RoleNames.AutomationAdmin)));
+    }
+
+    [Fact]
+    public async Task AdminFeed_TimerOnARuleWhoseSensorWasSold_IsLeftOut()
+    {
+        // The caller saved a timed rule from battery sensor 9 to their socket 10, then sold sensor 9.
+        var db = CreateDbContext();
+        SeedAccessChain(db, "user-1", isOwner: true);
+        AddSensor(db, "buyer", 9, "hub-9");
+        var rule = MakeRule(targetId: 10, sensorId: 9);
+        RunTimer(rule, DateTime.UtcNow);
+        db.AutomationRules.Add(rule);
+        db.SaveChanges();
+
+        Assert.Empty(await ListAsync(CreateControllerInRole(db, RoleNames.AutomationAdmin)));
+    }
 }

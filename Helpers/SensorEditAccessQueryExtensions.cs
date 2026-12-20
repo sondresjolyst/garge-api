@@ -98,5 +98,17 @@ namespace garge_api.Helpers
             return rules.Where(r => editors.Any(e => e.SensorId == r.SensorId
                 && switchEditors.Any(t => t.UserId == e.UserId && t.SwitchId == r.TargetId)));
         }
+
+        /// <summary>
+        /// Rules one user can edit both ends of, whether or not the sensors are on. A rule in this set that is not
+        /// runnable stopped only because a sensor is turned off, not because someone lost access.
+        /// </summary>
+        public static IQueryable<AutomationRule> WhereRunnableOrPausedByATurnedOffSensor(this IQueryable<AutomationRule> rules, ApplicationDbContext db)
+        {
+            var editors = db.UserSensors.WhereCanEdit();
+            var switchEditors = db.SwitchEditors();
+            return rules.Where(r => editors.Any(e => e.SensorId == r.SensorId
+                && switchEditors.Any(t => t.UserId == e.UserId && t.SwitchId == r.TargetId)));
+        }
     }
 }

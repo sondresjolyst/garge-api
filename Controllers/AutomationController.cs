@@ -202,11 +202,14 @@ namespace garge_api.Controllers
                 var runnableRules = await _context.AutomationRules.AsNoTracking()
                     .WhereRunnable(_context)
                     .ToListAsync(ct);
-                // A timer started while its rule could run is let finish, so the operator turns the socket off at
-                // the end and clears the timer. Such a rule stays marked not runnable and cannot start a timer.
+                // A timer started while its rule could run is let finish when only a turned off sensor stopped the
+                // rule, so the operator turns the socket off at the end and clears the timer. Expired timers are kept
+                // for that. A rule that lost access is left out and its socket keeps its last state. Such a rule stays
+                // marked not runnable and cannot start a timer.
                 var runnableIds = runnableRules.Select(r => r.Id).ToHashSet();
                 var endingTimers = (await _context.AutomationRules.AsNoTracking()
                         .Where(r => r.TimerDurationHours != null && r.TimerActivatedAt != null)
+                        .WhereRunnableOrPausedByATurnedOffSensor(_context)
                         .ToListAsync(ct))
                     .Where(r => !runnableIds.Contains(r.Id));
                 return Ok(runnableRules.Select(r => ToDto(r, runnable: true))
