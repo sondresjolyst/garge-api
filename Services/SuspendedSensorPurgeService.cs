@@ -96,19 +96,6 @@ namespace garge_api.Services
                 if (hasCoverage)
                     continue;
 
-                // Sharee access derives from the owner, so the people it is shared with go first, their periods
-                // included. Their periods would otherwise keep the owner's readings in the share window from being
-                // anonymized. Other owners keep theirs.
-                var viewerIds = await db.UserSensors
-                    .Where(us => us.SensorId == item.SensorId && !us.IsOwner)
-                    .Select(us => us.UserId)
-                    .ToListAsync(ct);
-                foreach (var viewerId in viewerIds)
-                    await SensorRemoval.RemoveMemberAsync(db, item.SensorId, viewerId, ct);
-                db.SensorOwnershipPeriods.RemoveRange(db.SensorOwnershipPeriods
-                    .Where(p => p.SensorId == item.SensorId && viewerIds.Contains(p.UserId)));
-                await db.SaveChangesAsync(ct);
-
                 // Move this owner's exclusive telemetry to the ML store and delete its period(s).
                 var periodIds = await db.SensorOwnershipPeriods
                     .Where(p => p.UserId == item.UserId && p.SensorId == item.SensorId)
@@ -117,8 +104,15 @@ namespace garge_api.Services
                 foreach (var periodId in periodIds)
                     await anonymizer.AnonymizeSensorPeriodAsync(periodId, ct);
 
-                // Force-unclaim: remove ownership and the owner's personal rows for this sensor.
+                // Force-unclaim: remove ownership and the owner's personal rows for this sensor. As in an owner's
+                // unclaim, the people it is shared with lose it too, with their personal rows.
                 await SensorRemoval.RemoveMemberAsync(db, item.SensorId, item.UserId, ct);
+                var viewerIds = await db.UserSensors
+                    .Where(us => us.SensorId == item.SensorId && !us.IsOwner)
+                    .Select(us => us.UserId)
+                    .ToListAsync(ct);
+                foreach (var viewerId in viewerIds)
+                    await SensorRemoval.RemoveMemberAsync(db, item.SensorId, viewerId, ct);
                 await db.SaveChangesAsync(ct);
 
                 // Shares of a socket left with no owner are revoked, and the device gets its settings again.

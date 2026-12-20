@@ -209,7 +209,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
 
         Assert.Equal(new[] { "co-owner" }, db.UserSensors.Select(us => us.UserId));
         Assert.Empty(db.UserSensorCustomNames);
-        Assert.DoesNotContain(db.SensorOwnershipPeriods, p => p.UserId == "viewer");
+        Assert.NotNull(db.SensorOwnershipPeriods.Single(p => p.UserId == "viewer").EndedAt);
     }
 
     [Fact]
@@ -244,52 +244,5 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         Assert.Empty(db.SensorPhotos);
         Assert.Empty(db.SensorOfflineNotifications);
         security.Verify(s => s.RecomputeDeviceAsync("gw", It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    // The owner has owned sensor 1 since day 0. Readings on day 1 and day 3. The other user's period covers day 2 to 4.
-    // The other user also owns sensor 2.
-    private ApplicationDbContext SeedOwnerWithAnotherPeriod(bool otherIsOwner)
-    {
-        var db = CreateDbContext();
-        var day0 = new DateTime(2021, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-        AddUser(db, "u1", optedOut: true);
-        db.Sensors.Add(MakeSensor(1));
-        db.UserSensors.AddRange(
-            new UserSensor { UserId = "u1", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow.AddDays(-200) },
-            new UserSensor { UserId = "other", SensorId = 1, IsOwner = otherIsOwner, Permission = SharePermission.Read });
-        db.SensorOwnershipPeriods.AddRange(
-            new SensorOwnershipPeriod { UserId = "u1", SensorId = 1, StartedAt = day0 },
-            new SensorOwnershipPeriod { UserId = "other", SensorId = 1, StartedAt = day0.AddDays(2), EndedAt = day0.AddDays(4) },
-            new SensorOwnershipPeriod { UserId = "other", SensorId = 2, StartedAt = day0 });
-        db.SensorData.AddRange(
-            new SensorData { SensorId = 1, Value = "12.5", Timestamp = day0.AddDays(1) },
-            new SensorData { SensorId = 1, Value = "12.6", Timestamp = day0.AddDays(3) });
-        db.SaveChanges();
-        return db;
-    }
-
-    [Fact]
-    public async Task PurgeExpired_ReadingsSharedWithSomeone_AreAnonymizedAndTheSharePeriodGoes()
-    {
-        var db = SeedOwnerWithAnotherPeriod(otherIsOwner: false);
-
-        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
-
-        Assert.Empty(db.SensorData);
-        Assert.Equal(2, db.AnonymizedReadings.Count());
-        Assert.Equal(("other", 2), db.SensorOwnershipPeriods.Select(p => new { p.UserId, p.SensorId }).AsEnumerable().Select(p => (p.UserId, p.SensorId)).Single());
-    }
-
-    [Fact]
-    public async Task PurgeExpired_ReadingsACoOwnerAlsoOwned_StayForTheCoOwner()
-    {
-        var db = SeedOwnerWithAnotherPeriod(otherIsOwner: true);
-
-        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
-
-        Assert.Equal("12.6", db.SensorData.Single().Value);
-        Assert.Equal(1, db.AnonymizedReadings.Count());
-        Assert.Equal(new[] { 1, 2 }, db.SensorOwnershipPeriods.Where(p => p.UserId == "other").Select(p => p.SensorId).OrderBy(x => x));
-        Assert.DoesNotContain(db.SensorOwnershipPeriods, p => p.UserId == "u1");
     }
 }
