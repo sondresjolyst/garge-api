@@ -1897,7 +1897,9 @@ public class SubscriptionsControllerTests : ControllerTestBase
         var result = await CreateController(db, vipps: vipps).InitiateSubscription(
             new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
 
-        Assert.IsType<ConflictObjectResult>(result);
+        var denied = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(403, denied.StatusCode);
+        Assert.Contains("accountDeleted", JsonSerializer.Serialize(denied.Value));
         vipps.Verify(v => v.CancelAgreementAsync("agr_new", It.IsAny<string>(), It.IsAny<bool?>()), Times.Once);
         var sub = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
         Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
@@ -1905,7 +1907,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task Webhook_ActivatedForAPendingSubscriptionOfADeletedAccount_StopsIt_AndTellsTheAdmins()
+    public async Task Webhook_ActivatedForAPendingSubscriptionOfADeletedAccount_StopsIt()
     {
         using var db = CreateDbContext();
         db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L", IsDeleted = true });
@@ -1931,7 +1933,140 @@ public class SubscriptionsControllerTests : ControllerTestBase
         Assert.NotNull(updated.AgreementStopRequestedAt);
         Assert.Null(updated.StartDate);
         subEmail.Verify(e => e.SendActivatedAsync(It.IsAny<int>()), Times.Never);
+        // Its initial charge is refunded when its capture arrives, so the activation tells no one.
+        notifier.Verify(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private static Mock<IVippsService> CreateThrows(params Exception?[] answers)
+    {
+        var vipps = MockVipps();
+        var setup = vipps.SetupSequence(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(),
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()));
+        foreach (var answer in answers)
+            setup = answer == null
+                ? setup.ReturnsAsync(new VippsCreateAgreementResponse { AgreementId = "agr_new", VippsConfirmationUrl = "https://vipps.no/confirm/agr_new" })
+                : setup.ThrowsAsync(answer);
+        return vipps;
+    }
+
+    private Task<IActionResult> InitiateAsync(ApplicationDbContext db, Mock<IVippsService> vipps) =>
+        CreateController(db, vipps: vipps).InitiateSubscription(
+            new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+
+    [Fact]
+    public async Task Initiate_ACreateWhoseAnswerWasLost_IsSentAgainWithTheSameKey()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = CreateThrows(new HttpRequestException("connection reset"), null);
+
+        var result = await InitiateAsync(db, vipps);
+
+        Assert.IsType<OkObjectResult>(result);
+        var sub = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal("agr_new", sub.VippsAgreementId);
+        vipps.Verify(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<int>(), It.IsAny<int>(), $"sub-{sub.Id}"), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task Initiate_ACreateThatFailsTwiceAfterVippsMayHaveAnswered_KeepsTheSubscriptionStoppedAndMarked()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = CreateThrows(new VippsApiException("bad gateway", null, System.Net.HttpStatusCode.BadGateway),
+            new TaskCanceledException("timeout"));
+
+        var result = await InitiateAsync(db, vipps);
+
+        Assert.Equal(502, Assert.IsType<ObjectResult>(result).StatusCode);
+        var sub = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+        Assert.NotNull(sub.AgreementStopRequestedAt);
+        Assert.Equal(string.Empty, sub.VippsAgreementId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Initiate_ACreateVippsRefused_RemovesTheSubscription_WithoutSendingItAgain(bool tokenFailure)
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        HttpRequestException refusal = tokenFailure
+            ? new VippsAccessTokenException("no token", null, System.Net.HttpStatusCode.Unauthorized)
+            : new VippsApiException("refused", null, System.Net.HttpStatusCode.BadRequest);
+        var vipps = CreateThrows(refusal);
+
+        var result = await InitiateAsync(db, vipps);
+
+        Assert.Equal(502, Assert.IsType<ObjectResult>(result).StatusCode);
+        Assert.Empty(db.Subscriptions);
+        vipps.Verify(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()), Times.Once);
+    }
+
+    private static async Task<(Subscription Sub, Invoice Charge, Mock<IInvoiceService> Invoice)> SeedDeletedOwnersCaptureAsync(ApplicationDbContext db)
+    {
+        db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L", IsDeleted = true });
+        db.Products.Add(new Product { Id = 61, Name = "Garge Basic", PriceInOre = 5900, Interval = BillingInterval.Monthly, Type = ProductType.Primary, IsActive = true });
+        var sub = new Subscription { UserId = "user-1", ProductId = 61, VippsAgreementId = "agr_gone", Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow };
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var charge = new Invoice { SubscriptionId = sub.Id, VippsChargeId = "chr-initial", AmountInOre = 5900, IssuedAt = DateTime.UtcNow, PdfData = [1] };
+        db.Invoices.Add(charge);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var invoice = new Mock<IInvoiceService>();
+        invoice.Setup(i => i.GenerateForSubscriptionChargeAsync(sub.Id, "chr-initial", 5900, It.IsAny<DateTime>())).ReturnsAsync(charge.Id);
+        return (sub, charge, invoice);
+    }
+
+    private static string CaptureBody() => JsonSerializer.Serialize(new
+    {
+        agreementId = "agr_gone", msn = "msn-prod", eventId = "evt-capture", eventType = "recurring.charge-captured.v1",
+        occurred = DateTime.UtcNow, chargeId = "chr-initial", amount = 5900, amountCaptured = 5900
+    });
+
+    [Fact]
+    public async Task Webhook_AChargeCapturedFromADeletedAccount_IsRefundedAndCredited_WithoutAnAlert()
+    {
+        using var db = CreateDbContext();
+        var (_, charge, invoice) = await SeedDeletedOwnersCaptureAsync(db);
+        var notifier = await AdminNotifierAsync(db);
+        var vipps = MockVipps();
+
+        var ctrl = CreateWebhook(db, vipps: vipps, settings: new AppSettings { Id = 1, VippsSubscriptionWebhookSecret = "secret" },
+            invoice: invoice.Object, notifier: notifier.Object);
+        SetupValidWebhookRequest(ctrl, CaptureBody());
+        Assert.Equal(200, await ctrl.Webhook());
+
+        vipps.Verify(v => v.RefundChargeAsync("agr_gone", "chr-initial", 5900, It.IsAny<string>(), $"refund-inv-{charge.Id}-0", It.IsAny<bool?>()), Times.Once);
+        Assert.Equal(5900, (await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).RefundedInOre);
+        invoice.Verify(i => i.CreditRefundsAsync(charge.Id, It.IsAny<CancellationToken>()), Times.Once);
+        notifier.Verify(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Webhook_AChargeCapturedFromADeletedAccount_ThatCannotBeRefunded_TellsTheAdmins()
+    {
+        using var db = CreateDbContext();
+        var (sub, _, invoice) = await SeedDeletedOwnersCaptureAsync(db);
+        var notifier = await AdminNotifierAsync(db);
+        var vipps = MockVipps();
+        vipps.Setup(v => v.RefundChargeAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()))
+            .ThrowsAsync(new VippsApiException("refused", null, System.Net.HttpStatusCode.BadRequest));
+
+        var ctrl = CreateWebhook(db, vipps: vipps, settings: new AppSettings { Id = 1, VippsSubscriptionWebhookSecret = "secret" },
+            invoice: invoice.Object, notifier: notifier.Object);
+        SetupValidWebhookRequest(ctrl, CaptureBody());
+        Assert.Equal(200, await ctrl.Webhook());
+
+        Assert.Equal(0, (await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).RefundedInOre);
+        invoice.Verify(i => i.CreditRefundsAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
         notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription",
-            It.Is<string>(m => m.Contains("whose account is deleted") && m.Contains("initial charge")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+            It.Is<string>(m => m.Contains($"subscription #{sub.Id}") && m.Contains("Refunding it failed")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 }

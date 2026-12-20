@@ -147,80 +147,26 @@ public class DeletedUserPurgeServiceTests
         BaseUrl = "https://api.vipps.no", ClientId = "id", ClientSecret = "s", SubscriptionKey = "k", MerchantSerialNumber = "m",
     };
 
-    private static Mock<ISecurityNotifier> Notifier(ApplicationDbContext db, bool reachesAnAdmin)
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 400)]
+    [InlineData(true, 2000)]
+    public async Task Purge_AMark_HoldsTheUserAndTheAgreementId_HoweverOld(bool isTest, int daysMarked)
     {
-        db.Roles.Add(new Microsoft.AspNetCore.Identity.IdentityRole { Id = "role-admin", Name = "Admin", NormalizedName = "ADMIN" });
-        db.UserRoles.Add(new Microsoft.AspNetCore.Identity.IdentityUserRole<string> { UserId = "admin-1", RoleId = "role-admin" });
-        db.SaveChanges();
-        var notifier = new Mock<ISecurityNotifier>();
-        notifier.Setup(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(reachesAnAdmin);
-        return notifier;
-    }
-
-    private static void AddMarkedSub(ApplicationDbContext db, int daysMarked, bool isTest = false) =>
+        using var db = NewDb();
+        AddDeletedUser(db, "u1");
         db.Subscriptions.Add(new Subscription
         {
             UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, IsTest = isTest,
             Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddDays(-daysMarked),
         });
-
-    [Theory]
-    [InlineData(false, true, 1)]
-    [InlineData(true, true, 1)]
-    [InlineData(false, false, 0)]
-    public async Task Purge_AMarkOlderThan30Days_IsPurgedOnceTheAdminsAreToldWhichAgreementToStop(bool isTest, bool told, int expectedPurged)
-    {
-        using var db = NewDb();
-        AddDeletedUser(db, "u1");
-        AddMarkedSub(db, 31, isTest);
         await db.SaveChangesAsync(Ct);
-        var notifier = Notifier(db, told);
-
-        Assert.Equal(expectedPurged, await DeletedUserPurgeService.PurgeAsync(db, Ct, notifier.Object));
-        Assert.Equal(1 - expectedPurged, db.Subscriptions.Count());
-        notifier.Verify(n => n.NotifyUserAsync("admin-1", "A Vipps agreement must be stopped by hand", It.Is<string>(m => m.Contains("agr-u1")),
-            It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public async Task Purge_AYoungMark_HoldsTheUser_AndTellsNoOne()
-    {
-        using var db = NewDb();
-        AddDeletedUser(db, "u1");
-        AddMarkedSub(db, 29, isTest: true);
-        await db.SaveChangesAsync(Ct);
-        var notifier = Notifier(db, true);
-
-        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct, notifier.Object));
-        notifier.Verify(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task Purge_AnOldMarkWithinRetention_TellsNoOne()
-    {
-        using var db = NewDb();
-        AddDeletedUser(db, "u1");
-        AddOrderWithInvoice(db, "u1", DateTime.UtcNow);
-        AddMarkedSub(db, 400);
-        await db.SaveChangesAsync(Ct);
-        var notifier = Notifier(db, true);
-
-        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct, notifier.Object));
-        notifier.Verify(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task Purge_WithoutANotifier_AnOldMarkStillHolds()
-    {
-        using var db = NewDb();
-        AddDeletedUser(db, "u1");
-        AddMarkedSub(db, 730, isTest: true);
-        await db.SaveChangesAsync(Ct);
-        // There are admins to tell, but no way to tell them.
-        Notifier(db, true);
 
         Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct));
+        var kept = await db.Subscriptions.SingleAsync(Ct);
+        Assert.Equal("agr-u1", kept.VippsAgreementId);
+        Assert.Equal(isTest, kept.IsTest);
     }
 
     [Fact]

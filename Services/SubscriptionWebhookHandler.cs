@@ -131,14 +131,43 @@ namespace garge_api.Services
             subscription.UpdatedAt = DateTime.UtcNow;
             return VippsWebhookOutcome.Applied(async _ =>
             {
-                await AfterCommitAsync(subscription, payload, occurred, wasActive, chargeFailureCounted);
-                if ((wasStopped || ownerDeleted) && payload.EventType is VippsEvents.AgreementActivated or VippsEvents.ChargeCaptured)
-                    await AlertStoppedAsync(subscription, payload, ownerDeleted);
+                var invoiceId = await AfterCommitAsync(subscription, payload, occurred, wasActive, chargeFailureCounted);
+                // A charge captured from a deleted account is paid back. The admins are told only when that fails.
+                // Its agreement is stopped, which also cancels a reserved initial charge, so an activation needs no one.
+                if (ownerDeleted)
+                {
+                    if (payload.EventType == VippsEvents.ChargeCaptured && !await RefundAsync(invoiceId))
+                        await AlertStoppedAsync(subscription, payload, ownerDeleted: true);
+                }
+                else if (wasStopped && payload.EventType is VippsEvents.AgreementActivated or VippsEvents.ChargeCaptured)
+                    await AlertStoppedAsync(subscription, payload, ownerDeleted: false);
             });
         }
 
-        private async Task AfterCommitAsync(Subscription subscription, VippsRecurringEvent payload, DateTime? occurred, bool wasActive, bool chargeFailureCounted)
+        // Refunds what is left of the charge an invoice is for. False when it could not be refunded.
+        private async Task<bool> RefundAsync(int? invoiceId)
         {
+            if (invoiceId == null) return false;
+            try
+            {
+                var charge = await db.Invoices
+                    .Include(i => i.Subscription).ThenInclude(s => s!.Product)
+                    .FirstAsync(i => i.Id == invoiceId);
+                var left = charge.AmountInOre - charge.RefundedInOre;
+                if (left <= 0) return true;
+                return (await SubscriptionRefunds.RefundAsync(db, vipps, invoice, charge, left, logger)).Refunded;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Refunding invoice {InvoiceId} of a deleted account failed", invoiceId);
+                return false;
+            }
+        }
+
+        // Returns the id of the invoice made for a captured charge, if one was made.
+        private async Task<int?> AfterCommitAsync(Subscription subscription, VippsRecurringEvent payload, DateTime? occurred, bool wasActive, bool chargeFailureCounted)
+        {
+            int? invoiceId = null;
             logger.LogInformation("Webhook: agreement {AgreementId} -> {EventType}",
                 payload.AgreementId, payload.EventType);
 
@@ -169,7 +198,7 @@ namespace garge_api.Services
                     }
                     try
                     {
-                        await invoice.GenerateForSubscriptionChargeAsync(
+                        invoiceId = await invoice.GenerateForSubscriptionChargeAsync(
                             subscription.Id,
                             payload.ChargeId,
                             amountInOre.Value,
@@ -203,6 +232,7 @@ namespace garge_api.Services
                         ? "The charge for your Garge subscription is above the maximum amount you approved. Approve the new amount in the Vipps app."
                         : "We couldn't charge your Garge subscription. Please update your payment method in Vipps.");
             }
+            return invoiceId;
         }
 
         // A stopped subscription, or one of a deleted account, should never be activated or charged again. The
@@ -225,8 +255,9 @@ namespace garge_api.Services
             }
             var amount = payload.AmountCaptured ?? payload.Amount;
             var which = ownerDeleted ? "whose account is deleted" : "which is stopped";
+            var check = ownerDeleted ? "Refunding it failed. Refund it by hand." : "Check whether it has to be refunded.";
             var message = payload.EventType == VippsEvents.ChargeCaptured
-                ? $"Vipps captured {(amount is int ore ? $"{MoneyFormat.Nok(ore)} kr" : "a charge")} for subscription #{subscription.Id}, {which}. Check whether it has to be refunded."
+                ? $"Vipps captured {(amount is int ore ? $"{MoneyFormat.Nok(ore)} kr" : "a charge")} for subscription #{subscription.Id}, {which}. {check}"
                 : $"Vipps activated the agreement of subscription #{subscription.Id}, {which}. The agreement is being stopped. Check whether its initial charge has to be refunded.";
             try
             {

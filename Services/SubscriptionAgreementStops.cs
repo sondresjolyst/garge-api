@@ -9,24 +9,15 @@ namespace garge_api.Services
     /// <summary>Stops Vipps agreements, including those of subscriptions marked with <see cref="Subscription.AgreementStopRequestedAt"/>.</summary>
     public static class SubscriptionAgreementStops
     {
-        /// <summary>How long a mark keeps a deleted account from being purged when its agreement cannot be stopped.</summary>
-        public static readonly TimeSpan MarkHoldsPurge = TimeSpan.FromDays(30);
-
-        /// <summary>
-        /// How long a new subscription without an agreement id may still get one. The agreement id is saved once the
-        /// Vipps create call answers, which takes far less.
-        /// </summary>
-        public static readonly TimeSpan CreateMayBeInFlightFor = TimeSpan.FromHours(1);
-
         /// <summary>How long a stop may keep failing before the admins are told.</summary>
         public static readonly TimeSpan StopFailingAlertAfter = TimeSpan.FromDays(3);
 
         /// <summary>
-        /// Stops each marked agreement and clears the mark. When Vipps refuses the stop, the mark is cleared only if
-        /// the agreement is unknown, stopped or expired there. A pending agreement can still be accepted, so it
-        /// keeps the mark until it expires. Any other failure keeps the mark, and the charge scheduler tries
-        /// again with its next run. A subscription in an environment without credentials is left as it is, and so
-        /// is a new one whose agreement may still be created.
+        /// Stops each marked agreement and clears the mark. When the stop fails, the mark is cleared only if Vipps
+        /// says the agreement is stopped or expired. A pending agreement can still be accepted, so it keeps the mark
+        /// until it expires. Any other failure keeps the mark, and the charge scheduler tries again with its next
+        /// run. A subscription in an environment without credentials is left as it is, and so is one without an
+        /// agreement id, whose agreement Vipps may have created without the id reaching us.
         /// </summary>
         public static async Task StopAsync(ApplicationDbContext db, IVippsService vipps, VippsSettings settings,
             IEnumerable<Subscription> subscriptions, ILogger logger, CancellationToken ct)
@@ -34,14 +25,9 @@ namespace garge_api.Services
             foreach (var sub in subscriptions)
             {
                 if (sub.AgreementStopRequestedAt == null || !settings.IsConfigured(sub.IsTest)) continue;
-                if (string.IsNullOrEmpty(sub.VippsAgreementId))
-                {
-                    // The create call saves the agreement id when Vipps answers, so a new row may still get one.
-                    // Once that time has passed, there is no agreement to stop. Activating one marks it again.
-                    if (sub.CreatedAt > DateTime.UtcNow - CreateMayBeInFlightFor) continue;
-                }
-                else if (!await StopOneAsync(vipps, sub, logger)) continue;
+                if (string.IsNullOrEmpty(sub.VippsAgreementId) || !await StopOneAsync(vipps, sub, logger)) continue;
                 sub.AgreementStopRequestedAt = null;
+                sub.AgreementStopAlertedAt = null;
                 await db.SaveChangesAsync(ct);
             }
         }
@@ -62,8 +48,10 @@ namespace garge_api.Services
             {
                 // Vipps answers 204 to a stop of an agreement that is already stopped, and 400 to one it cannot
                 // update, such as a pending one. When a stop fails, the agreement itself decides.
+                // An agreement Vipps does not know is not taken as ended here. The read may have gone to the wrong
+                // environment while the agreement is still active.
                 var ended = await EndedStatusAsync(vipps, sub, logger);
-                if (ended != null)
+                if (ended is "STOPPED" or "EXPIRED")
                 {
                     logger.LogInformation("The Vipps agreement of subscription {SubscriptionId} is {Status}", sub.Id, ended);
                     return true;

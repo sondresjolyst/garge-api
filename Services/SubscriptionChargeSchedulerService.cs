@@ -60,15 +60,19 @@ namespace garge_api.Services
 
                 var stops = await SubscriptionAgreementStops.PendingAsync(db, stoppingToken);
                 foreach (var sub in stops.Where(s => !_vippsOpts.IsConfigured(s.IsTest)))
-                    await AlertOnceAsync(notifier, db, $"stop-unconfigured:{sub.Id}", "A Vipps agreement cannot be stopped",
+                    await AlertStopOnceAsync(notifier, db, sub,
                         $"Subscription #{sub.Id} is stopped, but its Vipps agreement is in the {(sub.IsTest ? "test" : "production")} environment, which has no credentials here. Stop it in the Vipps portal.",
-                        $"garge-stop-unconfigured-{sub.Id}", sub.Id, stoppingToken);
+                        stoppingToken);
+                foreach (var sub in stops.Where(s => string.IsNullOrEmpty(s.VippsAgreementId) && _vippsOpts.IsConfigured(s.IsTest)))
+                    await AlertStopOnceAsync(notifier, db, sub,
+                        $"Subscription #{sub.Id} is stopped, but it has no Vipps agreement id, and Vipps may have created its agreement. Look in the Vipps portal for an agreement created around {LocalTime.Format(sub.CreatedAt, "yyyy-MM-dd HH:mm")} and stop it.",
+                        stoppingToken);
                 await SubscriptionAgreementStops.StopAsync(db, vipps, _vippsOpts, stops, _logger, stoppingToken);
                 var failingSince = DateTime.UtcNow - SubscriptionAgreementStops.StopFailingAlertAfter;
                 foreach (var sub in stops.Where(s => s.AgreementStopRequestedAt < failingSince && _vippsOpts.IsConfigured(s.IsTest)))
-                    await AlertOnceAsync(notifier, db, $"stop-failing:{sub.Id}", "A Vipps agreement cannot be stopped",
+                    await AlertStopOnceAsync(notifier, db, sub,
                         $"Subscription #{sub.Id} is stopped, but stopping its Vipps agreement has failed since {LocalTime.Format(sub.AgreementStopRequestedAt!.Value, "yyyy-MM-dd")}. It is tried again every day. Check the log and the agreement in the Vipps portal.",
-                        $"garge-stop-failing-{sub.Id}", sub.Id, stoppingToken);
+                        stoppingToken);
 
                 var due = await DueAsync(db, cutoff, stoppingToken);
 
@@ -151,6 +155,16 @@ namespace garge_api.Services
                             "It is tried again with the next daily run. Check the agreement in the Vipps portal if it keeps failing.",
                             stoppingToken);
                     }
+
+                    // An account deleted while the charge was posted has its agreement stopped at once. Vipps cancels
+                    // the pending and due charges of an agreement it stops.
+                    if (sub.LastChargeKey == key && await db.Users.AnyAsync(u => u.Id == sub.UserId && u.IsDeleted, stoppingToken))
+                    {
+                        SubscriptionAgreementStops.MarkStopped(sub, DateTime.UtcNow);
+                        await db.SaveChangesAsync(stoppingToken);
+                        _logger.LogWarning("ChargeScheduler: stopped subscription {SubId}, its account was deleted while its charge was posted", sub.Id);
+                        await SubscriptionAgreementStops.StopAsync(db, vipps, _vippsOpts, [sub], _logger, stoppingToken);
+                    }
                 }
 
                 // Subscriptions that reached the attempt limit through charges that failed at Vipps.
@@ -183,6 +197,27 @@ namespace garge_api.Services
             AlertOnceAsync(notifier, db, $"{kind}:{key}", "Vipps refused a charge",
                 $"Vipps did not take the charge of {MoneyFormat.Nok(amountInOre)} kr due {LocalTime.Format(dueDate, "yyyy-MM-dd")} for subscription #{sub.Id} ({sub.Product?.Name}). {next}",
                 $"garge-charge-refused-{sub.Id}", sub.Id, ct);
+
+        // Tells the admins that a marked agreement cannot be stopped from here. The time it reached an admin is saved,
+        // so they are told once for each mark, across restarts.
+        private async Task AlertStopOnceAsync(ISecurityNotifier notifier, ApplicationDbContext db, Subscription sub, string message, CancellationToken ct)
+        {
+            if (sub.AgreementStopAlertedAt != null) return;
+            try
+            {
+                if (await notifier.NotifyAdminsAsync(db, "A Vipps agreement cannot be stopped", message, $"garge-stop-{sub.Id}", ct))
+                {
+                    sub.AgreementStopAlertedAt = DateTime.UtcNow;
+                    await db.SaveChangesAsync(ct);
+                }
+                else
+                    _logger.LogError("ChargeScheduler: the alert for subscription {SubId} reached no admin", sub.Id);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "ChargeScheduler: could not tell the admins about subscription {SubId}", sub.Id);
+            }
+        }
 
         // Sends the alert unless one with this key already reached an admin. One that reached nobody is sent again.
         private async Task AlertOnceAsync(ISecurityNotifier notifier, ApplicationDbContext db, string alertKey,

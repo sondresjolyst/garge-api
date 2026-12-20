@@ -126,26 +126,8 @@ namespace garge_api.Controllers
             if (left <= 0) return BadRequest("The charge is already refunded in full.");
             if (amount <= 0 || amount > left) return BadRequest($"The refund must be between 1 and {left} øre.");
 
-            // Each refund of the charge has its own key, so a retried request never refunds twice.
-            var key = $"refund-inv-{invoice.Id}-{invoice.RefundedInOre}";
-            try
-            {
-                await _vipps.RefundChargeAsync(invoice.Subscription.VippsAgreementId, invoice.VippsChargeId, amount,
-                    $"Refund, {invoice.Subscription.Product?.Name ?? "subscription"}", key, invoice.Subscription.IsTest);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Refund of {Amount} øre on subscription invoice {InvoiceId} failed at Vipps", amount, invoice.Id);
-                return StatusCode(502, "Vipps did not accept the refund.");
-            }
-
-            invoice.RefundedInOre += amount;
-            await _context.SaveChangesAsync();
-            _logger.LogInformation("Refunded {Amount} øre on subscription invoice {InvoiceId}", amount, invoice.Id);
-
-            int? creditNoteId = null;
-            try { creditNoteId = await _invoice.CreditRefundsAsync(invoice.Id); }
-            catch (Exception ex) { _logger.LogError(ex, "The credit note for the refund on invoice {InvoiceId} is made later", invoice.Id); }
+            var (refunded, creditNoteId) = await SubscriptionRefunds.RefundAsync(_context, _vipps, _invoice, invoice, amount, _logger);
+            if (!refunded) return StatusCode(502, "Vipps did not accept the refund.");
 
             return Ok(new { invoice.Id, invoice.AmountInOre, invoice.RefundedInOre, CreditNoteId = creditNoteId });
         }
@@ -274,22 +256,31 @@ namespace garge_api.Controllers
             VippsCreateAgreementResponse vippsResponse;
             try
             {
-                vippsResponse = await _vipps.CreateAgreementAsync(
-                    product, userId, redirectUrl, msisdn, unitPriceInOre, dto.Quantity, idempotencyKey);
-
-                subscription.VippsAgreementId = vippsResponse.AgreementId;
-                subscription.VippsConfirmationUrl = vippsResponse.VippsConfirmationUrl;
-                // The environment the agreement was created in decides which merchant its events come from.
-                subscription.IsTest = vippsResponse.IsTest;
-                await _context.SaveChangesAsync();
+                vippsResponse = await CreateAgreementAsync(product, userId, redirectUrl, msisdn, unitPriceInOre, dto.Quantity, idempotencyKey);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (IsRefusedCreate(ex))
             {
+                // Vipps refused the request, or it never got past the access token, so no agreement exists.
                 _context.Subscriptions.Remove(subscription);
                 await _context.SaveChangesAsync();
                 _logger.LogError(ex, "Vipps agreement creation failed for user {UserId}", userId);
                 return StatusCode(502, "Payment provider unavailable.");
             }
+            catch (Exception ex)
+            {
+                // Vipps may have created the agreement without its id reaching us. The subscription stays stopped
+                // and marked, and the charge scheduler tells the admins to find the agreement and stop it.
+                SubscriptionAgreementStops.MarkStopped(subscription, DateTime.UtcNow);
+                await _context.SaveChangesAsync();
+                _logger.LogError(ex, "Vipps agreement creation for subscription {SubscriptionId} has no known outcome", subscription.Id);
+                return StatusCode(502, "Payment provider unavailable.");
+            }
+
+            subscription.VippsAgreementId = vippsResponse.AgreementId;
+            subscription.VippsConfirmationUrl = vippsResponse.VippsConfirmationUrl;
+            // The environment the agreement was created in decides which merchant its events come from.
+            subscription.IsTest = vippsResponse.IsTest;
+            await _context.SaveChangesAsync();
 
             // An account deleted while Vipps created the agreement gets no agreement to accept. A stop that fails
             // keeps the mark, and the charge scheduler tries again.
@@ -302,7 +293,7 @@ namespace garge_api.Controllers
                     subscription.AgreementStopRequestedAt = null;
                     await _context.SaveChangesAsync();
                 }
-                return Conflict("The account is deleted.");
+                return StatusCode(StatusCodes.Status403Forbidden, new { code = "accountDeleted", message = "This account is deleted." });
             }
 
             _logger.LogInformation("Subscription {SubscriptionId} initiated for user {UserId}",
@@ -315,6 +306,31 @@ namespace garge_api.Controllers
                 VippsConfirmationUrl = vippsResponse.VippsConfirmationUrl
             });
         }
+
+        // Vipps answers a create sent again with the same idempotency key as it answered the first, so a create
+        // whose answer was lost is sent once more to learn its outcome. A refusal is final and is not sent again.
+        private async Task<VippsCreateAgreementResponse> CreateAgreementAsync(Product product, string userId, string redirectUrl,
+            string msisdn, int unitPriceInOre, int quantity, string idempotencyKey)
+        {
+            try
+            {
+                return await _vipps.CreateAgreementAsync(product, userId, redirectUrl, msisdn, unitPriceInOre, quantity, idempotencyKey);
+            }
+            catch (Exception ex) when (!IsRefusedCreate(ex))
+            {
+                _logger.LogWarning(ex, "Vipps agreement creation got no answer, it is sent again with the same key");
+                return await _vipps.CreateAgreementAsync(product, userId, redirectUrl, msisdn, unitPriceInOre, quantity, idempotencyKey);
+            }
+        }
+
+        // A 4xx from Vipps means it did not create the agreement, and it answers the same key with the same refusal.
+        // A token failure means the create was never sent. A 409 can mean the key was used before, and a 408 or 429
+        // can come before Vipps has acted, so their outcome is not known.
+        internal static bool IsRefusedCreate(Exception ex) =>
+            ex is VippsAccessTokenException
+            || (ex is HttpRequestException { StatusCode: { } status }
+                && (int)status is >= 400 and < 500
+                && status is not (System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.TooManyRequests));
 
         /// <summary>Cancels a specific active subscription by ID.</summary>
         [HttpPost("cancel/{id:int}")]
