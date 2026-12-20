@@ -340,4 +340,61 @@ public class UserControllerTests : ControllerTestBase
         Assert.IsType<OkObjectResult>(result);
         Assert.False(db.UserProfiles.Single().EmailNotificationsEnabled);
     }
+
+    [Fact]
+    public async Task ExportData_AutomationRules_AreTheOnesTheUserCanEditBothEndsOf()
+    {
+        // The user owns sensor 1, whose device found socket 10. User-2 owns sensors 2 and 3 and shares sensor 2
+        // with Read and sensor 3 with Edit.
+        using var db = CreateDbContext();
+        db.Switches.Add(new garge_api.Models.Switch.Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch" });
+        db.DiscoveredDevices.Add(new garge_api.Models.Mqtt.DiscoveredDevice { DiscoveredBy = "gw", Target = "sock", Type = "socket", Timestamp = DateTime.UtcNow });
+        db.UserProfiles.Add(new UserProfile { Id = "user-1", User = MakeDbUser() });
+        db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = 1, Name = "v", Type = "voltage", Role = "sensor", RegistrationCode = "rc", DefaultName = "Battery", ParentName = "gw" });
+        db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = 2, Name = "v2", Type = "voltage", Role = "sensor", RegistrationCode = "rc2", DefaultName = "Battery", ParentName = "gw2" });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "user-1", SensorId = 1, IsOwner = true });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "user-2", SensorId = 2, IsOwner = true });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "user-1", SensorId = 2, IsOwner = false, Permission = SharePermission.Read });
+        db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = 3, Name = "v3", Type = "voltage", Role = "sensor", RegistrationCode = "rc3", DefaultName = "Battery", ParentName = "gw3" });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "user-2", SensorId = 3, IsOwner = true });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "user-1", SensorId = 3, IsOwner = false, Permission = SharePermission.Edit });
+        db.AutomationRules.AddRange(
+            new garge_api.Models.Automation.AutomationRule { TargetType = "socket", TargetId = 10, SensorType = "voltage", SensorId = 1, Condition = "<", Threshold = 12.4, Action = "on" },
+            new garge_api.Models.Automation.AutomationRule { TargetType = "socket", TargetId = 10, SensorType = "voltage", SensorId = 2, Condition = "<", Threshold = 12.4, Action = "on" },
+            new garge_api.Models.Automation.AutomationRule { TargetType = "socket", TargetId = 20, SensorType = "voltage", SensorId = 1, Condition = "<", Threshold = 12.4, Action = "on" },
+            new garge_api.Models.Automation.AutomationRule { TargetType = "socket", TargetId = 10, SensorType = "voltage", SensorId = 3, Condition = "<", Threshold = 12.4, Action = "on" },
+            new garge_api.Models.Automation.AutomationRule { TargetType = "socket", TargetId = 30, SensorType = "voltage", SensorId = 3, Condition = "<", Threshold = 12.4, Action = "on" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        MockUserManager.Setup(m => m.FindByIdAsync("user-1")).ReturnsAsync(MakeDbUser());
+
+        var result = Assert.IsType<OkObjectResult>(await CreateUserController(db).ExportData("user-1"));
+        var json = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+        var rules = json.RootElement.GetProperty("AutomationRules").EnumerateArray().ToList();
+
+        // Sensors 1 and 3 to the reachable socket 10. The rules to out of reach sockets 20 and 30 are left out.
+        var pairs = rules.Select(r => (r.GetProperty("SensorId").GetInt32(), r.GetProperty("TargetId").GetInt32())).OrderBy(x => x);
+        Assert.Equal(new[] { (1, 10), (3, 10) }, pairs);
+    }
+
+    [Fact]
+    public async Task ExportData_SensorBoughtFromSomeoneElse_LeavesOutTheSellersRule()
+    {
+        // The seller's gateway found socket 40, and the seller drove it from battery sensor 5, which the user now owns.
+        using var db = CreateDbContext();
+        db.UserProfiles.Add(new UserProfile { Id = "user-1", User = MakeDbUser() });
+        db.Switches.Add(new garge_api.Models.Switch.Switch { Id = 40, Name = "seller-sock", Type = "socket", Role = "switch" });
+        db.DiscoveredDevices.Add(new garge_api.Models.Mqtt.DiscoveredDevice { DiscoveredBy = "seller-gw", Target = "seller-sock", Type = "socket", Timestamp = DateTime.UtcNow });
+        db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = 4, Name = "g", Type = "temperature", Role = "sensor", RegistrationCode = "rc4", DefaultName = "Gateway", ParentName = "seller-gw" });
+        db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = 5, Name = "v5", Type = "voltage", Role = "sensor", RegistrationCode = "rc5", DefaultName = "Battery", ParentName = "bike" });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "seller", SensorId = 4, IsOwner = true });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "user-1", SensorId = 5, IsOwner = true });
+        db.AutomationRules.Add(new garge_api.Models.Automation.AutomationRule { TargetType = "socket", TargetId = 40, SensorType = "voltage", SensorId = 5, Condition = "<", Threshold = 12.4, Action = "on" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        MockUserManager.Setup(m => m.FindByIdAsync("user-1")).ReturnsAsync(MakeDbUser());
+
+        var result = Assert.IsType<OkObjectResult>(await CreateUserController(db).ExportData("user-1"));
+        var json = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+
+        Assert.Empty(json.RootElement.GetProperty("AutomationRules").EnumerateArray());
+    }
 }

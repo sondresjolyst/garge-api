@@ -1,5 +1,6 @@
 ﻿using garge_api.Constants;
 using garge_api.Dtos.Automation;
+using garge_api.Helpers;
 using garge_api.Models;
 using garge_api.Models.Automation;
 using garge_api.Services;
@@ -47,31 +48,56 @@ namespace garge_api.Controllers
             }
         }
 
-        private async Task<bool> UserHasAccessToAutomationAsync(AutomationRule rule)
+        private AutomationRuleDto ToDto(AutomationRule rule, bool runnable)
         {
-            if (User.IsInAnyRole(RoleNames.Admin, RoleNames.AutomationAdmin))
+            var dto = _mapper.Map<AutomationRuleDto>(rule);
+            dto.Runnable = runnable;
+            return dto;
+        }
+
+        private bool IsAutomationAdmin() => User.IsInAnyRole(RoleNames.Admin, RoleNames.AutomationAdmin);
+
+        private const string NotRunnableMessage =
+            "No single user can edit both this sensor and this socket, so the rule would never run.";
+
+        /// <summary>
+        /// Every action on a saved rule needs the caller to edit both its sensor and its target. A rule left
+        /// without such a user after a share is revoked or a sensor changes owner does not run, and only an
+        /// admin can delete it, because rules have no creator column.
+        /// </summary>
+        private async Task<bool> CanUseRuleAsync(AutomationRule rule)
+            => IsAutomationAdmin() || await CallerCanEditBothAsync(rule.SensorId, rule.TargetId);
+
+        /// <summary>
+        /// A rule acts on its sensor's readings and switches its socket, so making one act needs edit access to
+        /// the sensor and to a sensor whose device discovered the socket. Admins are checked separately.
+        /// </summary>
+        private async Task<bool> CallerCanEditBothAsync(int sensorId, int targetId)
+        {
+            var userId = User.GetUserId();
+            return await _context.UserCanEditSensorAsync(userId, sensorId)
+                && await _context.UserCanEditSwitchAsync(userId, targetId);
+        }
+
+        /// <summary>
+        /// Whether the caller may save a rule with this sensor and target. Admins skip the per-user check but
+        /// are refused a rule that could never run.
+        /// </summary>
+        private async Task<ActionResult?> RefuseSaveAsync(int sensorId, int targetId)
+        {
+            if (IsAutomationAdmin())
             {
-                return true;
+                return await _context.OneUserCanEditBothAsync(sensorId, targetId)
+                    ? null
+                    : UnprocessableEntity(new { message = NotRunnableMessage });
             }
 
             var userId = User.GetUserId();
-
-            // Sensors the user can act on: owned, or shared with Edit. A read-only share must not let
-            // the recipient create or change automations on the owner's garage.
-            var accessibleParentNames = await _context.UserSensors
-                .Where(us => us.UserId == userId && (us.IsOwner || us.Permission == garge_api.Models.SharePermission.Edit))
-                .Join(_context.Sensors, us => us.SensorId, s => s.Id, (us, s) => s.ParentName)
-                .ToListAsync();
-
-            // Resolve the target switch's name.
-            var targetSwitch = await _context.Switches.FindAsync(rule.TargetId);
-            var targetName = targetSwitch?.Name;
-
-            // Allow access only when a device the user can act on has discovered this target.
-            var discovered = targetName != null && await _context.DiscoveredDevices
-                .AnyAsync(dd => accessibleParentNames.Contains(dd.DiscoveredBy) && dd.Target == targetName);
-
-            return discovered;
+            if (!await _context.UserCanEditSensorAsync(userId, sensorId))
+                return Forbid();
+            if (!await _context.UserCanEditSwitchAsync(userId, targetId))
+                return Forbid();
+            return null;
         }
 
         /// <summary>
@@ -83,6 +109,7 @@ namespace garge_api.Controllers
         [SwaggerOperation(Summary = "Creates a new automation rule.")]
         [SwaggerResponse(200, "Rule created successfully.", typeof(AutomationRuleDto))]
         [SwaggerResponse(403, "Forbidden.")]
+        [SwaggerResponse(422, "No single user can edit both the sensor and the socket.")]
         public async Task<ActionResult<AutomationRuleDto>> CreateRule([FromBody] CreateAutomationRuleDto dto)
         {
             var rule = new AutomationRule
@@ -102,16 +129,17 @@ namespace garge_api.Controllers
                 TimerDurationHours = dto.TimerDurationHours,
             };
 
-            if (!await UserHasAccessToAutomationAsync(rule))
+            var refusal = await RefuseSaveAsync(rule.SensorId, rule.TargetId);
+            if (refusal != null)
             {
-                return Forbid();
+                return refusal;
             }
 
             _context.AutomationRules.Add(rule);
             await _context.SaveChangesAsync();
             await ReconcileSecurityAsync(rule.SensorId);
 
-            return Ok(_mapper.Map<AutomationRuleDto>(rule));
+            return Ok(ToDto(rule, runnable: true));
         }
 
         /// <summary>
@@ -127,8 +155,8 @@ namespace garge_api.Controllers
             if (rule == null)
                 return NotFound();
 
-            if (!await UserHasAccessToAutomationAsync(rule))
-                return Forbid();
+            if (!await CanUseRuleAsync(rule))
+                return NotFound();
 
             rule.LastTriggeredAt = DateTime.UtcNow;
             await _context.SaveChangesAsync();
@@ -138,43 +166,39 @@ namespace garge_api.Controllers
         /// <summary>
         /// Gets all automation rules.
         /// </summary>
+        /// <param name="ct">Cancels the request.</param>
+        /// <param name="includeNotRunnable">Admin only: also return rules that cannot run, marked by Runnable.</param>
         /// <returns>List of rules.</returns>
         [HttpGet]
         [SwaggerOperation(Summary = "Gets all automation rules the user has access to.")]
         [SwaggerResponse(200, "List of rules.", typeof(IEnumerable<AutomationRuleDto>))]
-        public async Task<ActionResult<IEnumerable<AutomationRuleDto>>> GetRules(CancellationToken ct = default)
+        public async Task<ActionResult<IEnumerable<AutomationRuleDto>>> GetRules(
+            CancellationToken ct = default, [FromQuery] bool includeNotRunnable = false)
         {
-            var allRules = await _context.AutomationRules.AsNoTracking().ToListAsync(ct);
+            // An Admin can ask for the rules that cannot run as well, to find and delete them. The operator
+            // never sends this, and AutomationAdmin is not allowed it, so the feed stays runnable only.
+            if (includeNotRunnable && User.IsInRole(RoleNames.Admin))
+            {
+                var allRules = await _context.AutomationRules.AsNoTracking().ToListAsync(ct);
+                var runnableIds = (await _context.AutomationRules.WhereRunnable(_context).Select(r => r.Id).ToListAsync(ct)).ToHashSet();
+                return Ok(allRules.Select(r => ToDto(r, runnableIds.Contains(r.Id))).ToList());
+            }
 
-            // Admins see every rule (matches UserHasAccessToAutomationAsync's admin short-circuit).
-            if (User.IsInAnyRole(RoleNames.Admin, RoleNames.AutomationAdmin))
-                return Ok(allRules.Select(r => _mapper.Map<AutomationRuleDto>(r)).ToList());
+            // Admins, the operator among them, get the rules that can run. A rule whose sensor and socket
+            // no single user can edit must not act.
+            if (IsAutomationAdmin())
+            {
+                var runnableRules = await _context.AutomationRules.AsNoTracking()
+                    .WhereRunnable(_context)
+                    .ToListAsync(ct);
+                return Ok(runnableRules.Select(r => ToDto(r, runnable: true)).ToList());
+            }
 
-            var userId = User.GetUserId();
-
-            // Sensors the caller can act on: owned, or shared with Edit. Computed once for the whole list
-            // instead of per rule. A read-only share must not let the recipient see the owner's automations.
-            var accessibleParentNames = await _context.UserSensors
-                .Where(us => us.UserId == userId && (us.IsOwner || us.Permission == garge_api.Models.SharePermission.Edit))
-                .Join(_context.Sensors, us => us.SensorId, s => s.Id, (us, s) => s.ParentName)
-                .ToListAsync(ct);
-
-            // The switch names a device the caller can act on has discovered. A rule is accessible when its
-            // target switch's name is in this set — identical to the per-rule discovered-device check.
-            var accessibleTargetNames = (await _context.DiscoveredDevices
-                .Where(dd => accessibleParentNames.Contains(dd.DiscoveredBy))
-                .Select(dd => dd.Target)
-                .ToListAsync(ct)).ToHashSet();
-
-            // Resolve each rule's target switch name once for the rules in play.
-            var targetIds = allRules.Select(r => r.TargetId).Distinct().ToList();
-            var switchNameById = await _context.Switches
-                .Where(s => targetIds.Contains(s.Id))
-                .ToDictionaryAsync(s => s.Id, s => s.Name, ct);
-
-            var accessibleRules = allRules
-                .Where(r => switchNameById.TryGetValue(r.TargetId, out var name) && accessibleTargetNames.Contains(name))
-                .Select(r => _mapper.Map<AutomationRuleDto>(r))
+            // Everyone else gets the rules they can edit both ends of.
+            var accessibleRules = (await _context.AutomationRules.AsNoTracking()
+                    .WhereUserCanEditBothEnds(_context, User.GetUserId())
+                    .ToListAsync(ct))
+                .Select(r => ToDto(r, runnable: true))
                 .ToList();
 
             return Ok(accessibleRules);
@@ -191,27 +215,19 @@ namespace garge_api.Controllers
         [SwaggerResponse(200, "Rule updated successfully.", typeof(AutomationRuleDto))]
         [SwaggerResponse(403, "Forbidden.")]
         [SwaggerResponse(404, "Rule not found.")]
+        [SwaggerResponse(422, "No single user can edit both the sensor and the socket.")]
         public async Task<ActionResult<AutomationRuleDto>> UpdateRule(int id, [FromBody] UpdateAutomationRuleDto dto)
         {
             var rule = await _context.AutomationRules.FindAsync(id);
             if (rule == null)
                 return NotFound();
 
-            if (!await UserHasAccessToAutomationAsync(rule))
-                return Forbid();
+            if (!await CanUseRuleAsync(rule))
+                return NotFound();
 
-            var tempRule = new AutomationRule
-            {
-                TargetType = dto.TargetType,
-                TargetId = dto.TargetId,
-                SensorType = dto.SensorType,
-                SensorId = dto.SensorId,
-                Condition = dto.Condition,
-                Threshold = dto.Threshold,
-                Action = dto.Action
-            };
-            if (!await UserHasAccessToAutomationAsync(tempRule))
-                return Forbid();
+            var refusal = await RefuseSaveAsync(dto.SensorId, dto.TargetId);
+            if (refusal != null)
+                return refusal;
 
             var previousSensorId = rule.SensorId;
             rule.TargetType = dto.TargetType;
@@ -231,7 +247,7 @@ namespace garge_api.Controllers
             await _context.SaveChangesAsync();
             await ReconcileSecurityAsync(previousSensorId, rule.SensorId);
 
-            return Ok(_mapper.Map<AutomationRuleDto>(rule));
+            return Ok(ToDto(rule, runnable: true));
         }
 
         /// <summary>
@@ -247,8 +263,8 @@ namespace garge_api.Controllers
             if (rule == null)
                 return NotFound();
 
-            if (!await UserHasAccessToAutomationAsync(rule))
-                return Forbid();
+            if (!await CanUseRuleAsync(rule))
+                return NotFound();
 
             rule.TimerActivatedAt = DateTime.UtcNow;
             await _context.SaveChangesAsync();
@@ -268,8 +284,8 @@ namespace garge_api.Controllers
             if (rule == null)
                 return NotFound();
 
-            if (!await UserHasAccessToAutomationAsync(rule))
-                return Forbid();
+            if (!await CanUseRuleAsync(rule))
+                return NotFound();
 
             rule.TimerActivatedAt = null;
             await _context.SaveChangesAsync();
@@ -284,7 +300,6 @@ namespace garge_api.Controllers
         [HttpDelete("{id}")]
         [SwaggerOperation(Summary = "Deletes an automation rule.")]
         [SwaggerResponse(204, "Rule deleted successfully.")]
-        [SwaggerResponse(403, "Forbidden.")]
         [SwaggerResponse(404, "Rule not found.")]
         public async Task<IActionResult> DeleteRule(int id)
         {
@@ -292,8 +307,8 @@ namespace garge_api.Controllers
             if (rule == null)
                 return NotFound();
 
-            if (!await UserHasAccessToAutomationAsync(rule))
-                return Forbid();
+            if (!await CanUseRuleAsync(rule))
+                return NotFound();
 
             var sensorId = rule.SensorId;
             _context.AutomationRules.Remove(rule);

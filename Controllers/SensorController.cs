@@ -34,9 +34,10 @@ namespace garge_api.Controllers
         private readonly ISubscriptionCapacityService _capacity;
         private readonly IPermissionService _permissions;
         private readonly ISecurityModeService _security;
+        private readonly IAutomationRuleReconciler _rules;
         private static readonly List<string> AdminRoles = new() { "SensorAdmin", "admin" };
 
-        public SensorController(ApplicationDbContext context, IMapper mapper, ILogger<SensorController> logger, IDeviceOwnershipService ownership, IHubContext<DeviceHub> hub, ISubscriptionCapacityService capacity, IPermissionService permissions, ISecurityModeService security)
+        public SensorController(ApplicationDbContext context, IMapper mapper, ILogger<SensorController> logger, IDeviceOwnershipService ownership, IHubContext<DeviceHub> hub, ISubscriptionCapacityService capacity, IPermissionService permissions, ISecurityModeService security, IAutomationRuleReconciler rules)
         {
             _context = context;
             _mapper = mapper;
@@ -46,6 +47,7 @@ namespace garge_api.Controllers
             _capacity = capacity;
             _permissions = permissions;
             _security = security;
+            _rules = rules;
         }
 
         private bool IsAdmin()
@@ -688,6 +690,7 @@ namespace garge_api.Controllers
             }
 
             await _security.RecomputeDeviceAsync(sensor.ParentName);
+            await _rules.ReconcileRulesTouchingAsync([sensor.Id], HttpContext.RequestAborted);
 
             _logger.LogInformation("Sensor unclaimed by user {@LogData}", new { CallerUserId = User.GetUserId(), id, CascadedViewers = callerWasOwner });
             return Ok(new { message = "Sensor removed from your account." });
@@ -786,9 +789,7 @@ namespace garge_api.Controllers
         {
             if (IsAdmin()) return true;
             var userId = User.GetUserId();
-            return userId != null && await _context.UserSensors.AnyAsync(us =>
-                us.UserId == userId && us.SensorId == sensorId &&
-                (us.IsOwner || us.Permission == SharePermission.Edit));
+            return userId != null && await _context.UserCanEditSensorAsync(userId, sensorId);
         }
 
         /// <summary>Returns the caller's relationship to a sensor for SensorDto.Access (admins count as owner).</summary>
@@ -842,6 +843,7 @@ namespace garge_api.Controllers
 
             await _context.SaveChangesAsync();
             _ownership.InvalidateSensor(id);
+            await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
             await _hub.Clients.Group(DeviceHub.UserGroup(target.Id))
                 .SendAsync("device-created", new { kind = "sensor", id });
 
@@ -867,6 +869,8 @@ namespace garge_api.Controllers
             await CleanUserSensorDataAsync(id, shareUserId);
             await _context.SaveChangesAsync();
             _ownership.InvalidateSensor(id);
+
+            await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
 
             _logger.LogInformation("Sensor share revoked {@LogData}", new { id, OwnerUserId = User.GetUserId(), shareUserId });
             return Ok(new { message = "Share revoked." });

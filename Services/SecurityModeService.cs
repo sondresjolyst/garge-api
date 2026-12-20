@@ -1,5 +1,6 @@
 using garge_api.Constants;
 using garge_api.Dtos.Sensor;
+using garge_api.Helpers;
 using garge_api.Hubs;
 using garge_api.Models;
 using garge_api.Models.Automation;
@@ -62,8 +63,11 @@ namespace garge_api.Services
         {
             if (!await IsVoltageSensorAsync(sensorId, ct)) return null;
 
+            // Only a runnable rule counts. A rule whose sensor and socket no single user can edit
+            // never sets this sensor's floor.
             var candidates = await db.AutomationRules
                 .Where(r => r.SensorId == sensorId && r.IsEnabled && (r.Condition == "<" || r.Condition == "<="))
+                .WhereRunnable(db)
                 .ToListAsync(ct);
             candidates = candidates
                 .Where(r => string.Equals(r.Action, "on", StringComparison.OrdinalIgnoreCase))

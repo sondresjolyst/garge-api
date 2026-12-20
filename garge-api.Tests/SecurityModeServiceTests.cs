@@ -378,6 +378,7 @@ public class SecurityModeServiceTests : ControllerTestBase
         AddSensor(db);
         AddSocket(db);
         AddChargingRule(db, condition: condition);
+        AddOwner(db);
         await db.SaveChangesAsync(Ct);
         var (service, _, _) = BuildService(db);
 
@@ -395,6 +396,7 @@ public class SecurityModeServiceTests : ControllerTestBase
         AddChargingRule(db, action: "off");
         AddChargingRule(db, enabled: false);
         AddChargingRule(db, targetId: 11);
+        AddOwner(db);
         await db.SaveChangesAsync(Ct);
         var (service, _, _) = BuildService(db);
 
@@ -409,6 +411,7 @@ public class SecurityModeServiceTests : ControllerTestBase
         AddSocket(db);
         AddChargingRule(db, threshold: 12.2, action: "ON");
         AddChargingRule(db, threshold: 12.6, action: "On");
+        AddOwner(db);
         await db.SaveChangesAsync(Ct);
         var (service, _, _) = BuildService(db);
 
@@ -732,5 +735,48 @@ public class SecurityModeServiceTests : ControllerTestBase
         var (service, _, _) = BuildService(db);
 
         Assert.Equal(SecuritySetResult.NoAlertChannel, await service.SetAsync(Owner, SensorId, true, Ct));
+    }
+
+    // A second device whose owner discovered socket 20 there. Rules from that socket to the test
+    // sensor are only valid when that owner can edit the test sensor.
+    private const string OtherDevice = "garge_ffffffffffff";
+
+    private static void SeedOtherGarage(Models.ApplicationDbContext db, string userId)
+    {
+        AddSensor(db, id: 2, device: OtherDevice);
+        AddSocket(db, id: 20, discoveredBy: OtherDevice);
+        AddOwner(db, userId, sensorId: 2);
+    }
+
+    [Fact]
+    public async Task FindChargingRule_IgnoresARuleWhoseSensorAndSocketHaveNoCommonEditor()
+    {
+        var db = CreateDbContext();
+        SeedReady(db, threshold: 12.2);
+        SeedOtherGarage(db, "stranger");
+        AddChargingRule(db, targetId: 20, threshold: 12.9);
+        await db.SaveChangesAsync(Ct);
+        var (service, _, _) = BuildService(db);
+
+        var rule = await service.FindChargingRuleAsync(SensorId, Ct);
+
+        Assert.Equal(SocketId, rule!.TargetId);
+    }
+
+    [Fact]
+    public async Task FindChargingRule_AcceptsARuleFromAnEditShare()
+    {
+        var db = CreateDbContext();
+        AddSensor(db);
+        AddOwner(db);
+        SeedOtherGarage(db, "friend");
+        db.UserSensors.Add(new UserSensor { UserId = "friend", SensorId = SensorId, IsOwner = false, Permission = Models.SharePermission.Edit });
+        AddChargingRule(db, targetId: 20);
+        await db.SaveChangesAsync(Ct);
+        var (service, _, _) = BuildService(db);
+
+        var rule = await service.FindChargingRuleAsync(SensorId, Ct);
+
+        Assert.Equal(20, rule!.TargetId);
     }
 }

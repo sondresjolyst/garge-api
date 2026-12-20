@@ -25,7 +25,7 @@ public class SensorCapacityEndpointTests : ControllerTestBase
         var controller = new SensorController(
             db, MockMapper.Object, NullLogger<SensorController>.Instance,
             new Mock<IDeviceOwnershipService>().Object, hub.Object, capacity,
-            new PermissionService(db), Mock.Of<ISecurityModeService>());
+            new PermissionService(db), Mock.Of<ISecurityModeService>(), Mock.Of<IAutomationRuleReconciler>());
         controller.ControllerContext = MakeControllerContext(userId);
         return controller;
     }

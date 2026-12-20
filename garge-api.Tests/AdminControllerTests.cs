@@ -546,4 +546,29 @@ public class AdminControllerTests : ControllerTestBase
         Assert.IsType<ConflictObjectResult>(result);
         Assert.Equal(SubscriptionStatus.Active, (await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).Status);
     }
+
+    [Fact]
+    public async Task GetStats_ActiveAutomations_CountsEnabledRulesThatCanRun()
+    {
+        var db = CreateDbContext();
+        MockUserManager.Setup(m => m.Users).Returns(db.Users);
+        db.Switches.Add(new garge_api.Models.Switch.Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch" });
+        db.DiscoveredDevices.Add(new garge_api.Models.Mqtt.DiscoveredDevice { DiscoveredBy = "gw", Target = "sock", Type = "socket", Timestamp = DateTime.UtcNow });
+        db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = 1, Name = "v", Type = "voltage", Role = "sensor", RegistrationCode = "rc", DefaultName = "Battery", ParentName = "gw" });
+        db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = 2, Name = "v2", Type = "voltage", Role = "sensor", RegistrationCode = "rc2", DefaultName = "Battery", ParentName = "gw2" });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "u1", SensorId = 1, IsOwner = true });
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "u2", SensorId = 2, IsOwner = true });
+        garge_api.Models.Automation.AutomationRule Rule(int sensorId, bool enabled) => new()
+        {
+            TargetType = "socket", TargetId = 10, SensorType = "voltage", SensorId = sensorId,
+            Condition = "<", Threshold = 12.4, Action = "on", IsEnabled = enabled
+        };
+        db.AutomationRules.AddRange(Rule(1, true), Rule(1, false), Rule(2, true));
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var result = await CreateAdminController(db).GetStats();
+
+        var dto = Assert.IsType<AdminStatsDto>(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal(1, dto.ActiveAutomations);
+    }
 }

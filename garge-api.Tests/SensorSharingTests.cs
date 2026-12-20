@@ -9,6 +9,7 @@ using garge_api.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
@@ -22,7 +23,8 @@ namespace garge_api.Tests;
 /// </summary>
 public class SensorSharingTests : ControllerTestBase
 {
-    private SensorController CreateController(ApplicationDbContext db, string userId, bool isAdmin = false)
+    private SensorController CreateController(ApplicationDbContext db, string userId, bool isAdmin = false,
+        ISecurityModeService? security = null, IServiceScopeFactory? scopes = null)
     {
         var ownership = new Mock<IDeviceOwnershipService>();
         ownership.Setup(o => o.CanUserAccessSensorAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -36,9 +38,19 @@ public class SensorSharingTests : ControllerTestBase
 
         var capacity = new SubscriptionCapacityService(db, new MemoryCache(new MemoryCacheOptions()));
         var controller = new SensorController(db, MockMapper.Object, NullLogger<SensorController>.Instance, ownership.Object, hub.Object, capacity,
-            new PermissionService(db), Mock.Of<ISecurityModeService>());
+            new PermissionService(db), security ?? Mock.Of<ISecurityModeService>(), Rules(db, security, scopes));
         controller.ControllerContext = MakeControllerContext(userId, isAdmin);
         return controller;
+    }
+
+    // The real reconciler, resolving Garge Security from the given scopes or from one holding the given service.
+    private static AutomationRuleReconciler Rules(ApplicationDbContext db, ISecurityModeService? security, IServiceScopeFactory? scopes)
+    {
+        scopes ??= new ServiceCollection()
+            .AddSingleton(security ?? Mock.Of<ISecurityModeService>())
+            .BuildServiceProvider()
+            .GetRequiredService<IServiceScopeFactory>();
+        return new AutomationRuleReconciler(db, scopes, NullLogger<AutomationRuleReconciler>.Instance);
     }
 
     private static Sensor MakeSensor(int id = 1) => new()
@@ -237,5 +249,98 @@ public class SensorSharingTests : ControllerTestBase
         Assert.IsType<OkObjectResult>(result);
         Assert.DoesNotContain(db.UserSensors, us => us.UserId == "viewer" && us.SensorId == 1);   // viewer left
         Assert.Contains(db.UserSensors, us => us.UserId == "owner" && us.SensorId == 1 && us.IsOwner); // owner stays
+    }
+
+    // The owner's gateway sensor 1 found socket 10. The viewer, holding Edit on sensor 1, drives that socket
+    // from their own battery sensor 9 on another device.
+    private async Task SeedViewerRuleOnOwnersSocketAsync(ApplicationDbContext db)
+    {
+        db.Users.AddRange(MakeUser("owner", "owner@x"), MakeUser("viewer", "viewer@x"));
+        db.Switches.Add(new Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch" });
+        db.DiscoveredDevices.Add(new DiscoveredDevice { DiscoveredBy = "gw", Target = "sock", Type = "socket", Timestamp = DateTime.UtcNow });
+        db.Sensors.Add(new Sensor { Id = 9, Name = "garge_volt_9", Type = "voltage", Role = "sensor", RegistrationCode = "rc9", DefaultName = "Battery", ParentName = "gw9" });
+        db.UserSensors.Add(new UserSensor { UserId = "viewer", SensorId = 9, IsOwner = true });
+        db.AutomationRules.Add(new garge_api.Models.Automation.AutomationRule
+        {
+            TargetType = "socket", TargetId = 10, SensorType = "voltage", SensorId = 9, Condition = "<", Threshold = 12.4, Action = "on"
+        });
+        await SeedOwnedSensorAsync(db, "owner");
+        await CreateController(db, "owner").ShareSensor(1, Share("viewer@x", SharePermission.Edit));
+    }
+
+    [Fact]
+    public async Task RevokeShare_ReconcilesTheSensorOfARuleOnASocketItsDeviceFound()
+    {
+        using var db = CreateDbContext();
+        await SeedViewerRuleOnOwnersSocketAsync(db);
+        var security = new Mock<ISecurityModeService>();
+
+        await CreateController(db, "owner", security: security.Object).RevokeShare(1, "viewer");
+
+        security.Verify(s => s.ReconcileSensorAsync(9, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task ShareSensor_DowngradeToRead_ReconcilesTheSensorOfARuleOnASocketItsDeviceFound()
+    {
+        using var db = CreateDbContext();
+        await SeedViewerRuleOnOwnersSocketAsync(db);
+        var security = new Mock<ISecurityModeService>();
+
+        await CreateController(db, "owner", security: security.Object).ShareSensor(1, Share("viewer@x", SharePermission.Read));
+
+        security.Verify(s => s.ReconcileSensorAsync(9, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task UnclaimSensor_Owner_ReconcilesTheSensorOfARuleOnASocketItsDeviceFound()
+    {
+        using var db = CreateDbContext();
+        await SeedViewerRuleOnOwnersSocketAsync(db);
+        var security = new Mock<ISecurityModeService>();
+
+        await CreateController(db, "owner", security: security.Object).UnclaimSensor(1);
+
+        security.Verify(s => s.ReconcileSensorAsync(9, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task RevokeShare_ReconcileFails_ShareIsStillRevoked()
+    {
+        using var db = CreateDbContext();
+        await SeedViewerRuleOnOwnersSocketAsync(db);
+        var security = new Mock<ISecurityModeService>();
+        security.Setup(s => s.ReconcileSensorAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("reconcile failed"));
+
+        var result = await CreateController(db, "owner", security: security.Object).RevokeShare(1, "viewer");
+
+        Assert.IsType<OkObjectResult>(result);
+        Assert.DoesNotContain(db.UserSensors, us => us.UserId == "viewer" && us.SensorId == 1);
+    }
+
+    [Fact]
+    public async Task RevokeShare_TurnsOffGargeSecurityThatReliedOnTheShare()
+    {
+        // The viewer armed Garge Security on their battery sensor 9 with a rule to the owner's socket,
+        // reachable through their Edit share of the owner's gateway sensor 1.
+        var dbName = Guid.NewGuid().ToString();
+        using var db = CreateDbContext(dbName);
+        await SeedViewerRuleOnOwnersSocketAsync(db);
+        db.UserProfiles.Add(new UserProfile { Id = "viewer", User = db.Users.Single(u => u.Id == "viewer"), PushNotificationsEnabled = true, EmailNotificationsEnabled = true });
+        GrantRoles(db, "viewer", garge_api.Constants.RoleNames.GargeSecurity);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var (armed, _, _) = SecurityTestData.BuildService(db);
+        Assert.Equal(SecuritySetResult.Ok, await armed.SetAsync("viewer", 9, true, TestContext.Current.CancellationToken));
+        var scopes = new ServiceCollection()
+            .AddScoped(_ => CreateDbContext(dbName))
+            .AddScoped<ISecurityModeService>(sp => SecurityTestData.BuildService(sp.GetRequiredService<ApplicationDbContext>()).Service)
+            .BuildServiceProvider()
+            .GetRequiredService<IServiceScopeFactory>();
+
+        await CreateController(db, "owner", scopes: scopes).RevokeShare(1, "viewer");
+
+        using var check = CreateDbContext(dbName);
+        Assert.False(check.UserSensorSecurities.Single(r => r.UserId == "viewer" && r.SensorId == 9).Enabled);
     }
 }

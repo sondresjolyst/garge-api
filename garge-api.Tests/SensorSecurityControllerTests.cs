@@ -246,7 +246,7 @@ public class SensorListSecurityFieldTests : ControllerTestBase
         var capacity = new Mock<ISubscriptionCapacityService>().Object;
         var (security, _, _) = BuildService(db);
         var controller = new SensorController(db, RealMapper, NullLogger<SensorController>.Instance, ownership.Object, hub.Object, capacity,
-            new PermissionService(db), security)
+            new PermissionService(db), security, Mock.Of<IAutomationRuleReconciler>())
         {
             ControllerContext = MakeControllerContext(userId)
         };

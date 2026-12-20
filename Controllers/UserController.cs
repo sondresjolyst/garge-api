@@ -239,9 +239,11 @@ namespace garge_api.Controllers
                 .OrderBy(e => e.StartedAt)
                 .ToListAsync();
 
+            // Rules have no creator column, so the user's rules are the ones GET /api/automation lists for them:
+            // rules whose sensor and socket they can both edit. Owning the sensor alone is not enough, since a
+            // sensor that changed hands still carries the previous owner's rules to the previous owner's socket.
             var automationRules = await _context.AutomationRules
-                .Where(r => sensorIds.Contains(r.SensorId)
-                            || (r.TargetType == SwitchTypes.Socket && switchIds.Contains(r.TargetId)))
+                .WhereUserCanEditBothEnds(_context, id)
                 .ToListAsync();
 
             var groups = await _context.Groups
