@@ -63,7 +63,10 @@ namespace garge_api.Services
                     await AlertStopOnceAsync(notifier, db, sub,
                         $"Subscription #{sub.Id} is stopped, but its Vipps agreement is in the {(sub.IsTest ? "test" : "production")} environment, which has no credentials here. Stop it in the Vipps portal.",
                         stoppingToken);
-                foreach (var sub in stops.Where(s => string.IsNullOrEmpty(s.VippsAgreementId) && _vippsOpts.IsConfigured(s.IsTest)))
+                // A new subscription has no agreement id until Vipps answers its create call, so the alert waits a little.
+                var createAnsweredBefore = DateTime.UtcNow - SubscriptionAgreementStops.CreateAnswerGrace;
+                foreach (var sub in stops.Where(s => string.IsNullOrEmpty(s.VippsAgreementId) && s.CreatedAt < createAnsweredBefore
+                                                     && _vippsOpts.IsConfigured(s.IsTest)))
                     await AlertStopOnceAsync(notifier, db, sub,
                         $"Subscription #{sub.Id} is stopped, but it has no Vipps agreement id, and Vipps may have created its agreement. Look in the Vipps portal for an agreement created around {LocalTime.Format(sub.CreatedAt, "yyyy-MM-dd HH:mm")} and stop it.",
                         stoppingToken);
@@ -126,8 +129,10 @@ namespace garge_api.Services
                         // A 400 or 404 can come from the access token or from the request as well as from the agreement,
                         // so the agreement decides. One that has ended can never be charged, and the subscription stops
                         // at once. Otherwise nothing is counted and the key stays, so the period is never charged twice.
+                        // An agreement Vipps does not know is not taken as ended, since the call may have gone to the
+                        // wrong environment.
                         var ended = await SubscriptionAgreementStops.EndedStatusAsync(vipps, sub, _logger);
-                        if (ended != null)
+                        if (ended is "STOPPED" or "EXPIRED")
                         {
                             sub.Status = SubscriptionStatus.Stopped;
                             sub.UpdatedAt = DateTime.UtcNow;
@@ -138,10 +143,13 @@ namespace garge_api.Services
                         }
                         else
                         {
-                            _logger.LogError(ex, "ChargeScheduler: Vipps refused the charge for subscription {SubId} due {DueDate}, its agreement has not ended",
-                                sub.Id, dueDate);
+                            _logger.LogError(ex, "ChargeScheduler: Vipps refused the charge for subscription {SubId} due {DueDate}, its agreement is {Status}",
+                                sub.Id, dueDate, ended ?? "not known to have ended");
+                            var agreement = ended == "UNKNOWN"
+                                ? "Vipps does not know its agreement, which can mean the call went to the wrong environment"
+                                : "Its agreement has not ended at Vipps";
                             await AlertAdminsAsync(notifier, db, sub, "refused", key, amountInOre, dueDate,
-                                "Its agreement has not ended at Vipps, so it is not counted against the subscriber and the same charge is tried again with the next daily run. Check the error in the log and the agreement in the Vipps portal.",
+                                $"{agreement}, so it is not counted against the subscriber and the same charge is tried again with the next daily run. Check the error in the log and the agreement in the Vipps portal.",
                                 stoppingToken);
                         }
                     }
@@ -199,7 +207,8 @@ namespace garge_api.Services
                 $"garge-charge-refused-{sub.Id}", sub.Id, ct);
 
         // Tells the admins that a marked agreement cannot be stopped from here. The time it reached an admin is saved,
-        // so they are told once for each mark, across restarts.
+        // so they are told once for each mark, across restarts. One time serves every kind of stop alert: a mark gets
+        // the kind that fits its environment and agreement id, which do not change while it is set.
         private async Task AlertStopOnceAsync(ISecurityNotifier notifier, ApplicationDbContext db, Subscription sub, string message, CancellationToken ct)
         {
             if (sub.AgreementStopAlertedAt != null) return;
@@ -252,10 +261,10 @@ namespace garge_api.Services
         {
             if (dueDate.AddDays(ChargeRetryDays + 2) > DateTime.UtcNow) return;
             var ended = await SubscriptionAgreementStops.EndedStatusAsync(vipps, sub, _logger);
-            if (ended == null)
+            if (ended is not ("STOPPED" or "EXPIRED"))
             {
                 await AlertOnceAsync(notifier, db, $"quiet-open:{key}", "A charge got no answer from Vipps",
-                    $"Subscription #{sub.Id} ({sub.Product?.Name}) had a charge due {LocalTime.Format(dueDate, "yyyy-MM-dd")} that Vipps never reported as captured or failed, and its agreement has not ended. Check the charge in the Vipps portal.",
+                    $"Subscription #{sub.Id} ({sub.Product?.Name}) had a charge due {LocalTime.Format(dueDate, "yyyy-MM-dd")} that Vipps never reported as captured or failed, and Vipps does not report its agreement as ended. Check the charge in the Vipps portal.",
                     $"garge-quiet-open-{sub.Id}", sub.Id, ct);
                 return;
             }

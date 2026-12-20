@@ -126,8 +126,26 @@ namespace garge_api.Controllers
             if (left <= 0) return BadRequest("The charge is already refunded in full.");
             if (amount <= 0 || amount > left) return BadRequest($"The refund must be between 1 and {left} øre.");
 
-            var (refunded, creditNoteId) = await SubscriptionRefunds.RefundAsync(_context, _vipps, _invoice, invoice, amount, _logger);
-            if (!refunded) return StatusCode(502, "Vipps did not accept the refund.");
+            // Each refund of the charge has its own key, so a retried request never refunds twice.
+            var key = $"refund-inv-{invoice.Id}-{invoice.RefundedInOre}";
+            try
+            {
+                await _vipps.RefundChargeAsync(invoice.Subscription.VippsAgreementId, invoice.VippsChargeId, amount,
+                    $"Refund, {invoice.Subscription.Product?.Name ?? "subscription"}", key, invoice.Subscription.IsTest);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Refund of {Amount} øre on subscription invoice {InvoiceId} failed at Vipps", amount, invoice.Id);
+                return StatusCode(502, "Vipps did not accept the refund.");
+            }
+
+            invoice.RefundedInOre += amount;
+            await _context.SaveChangesAsync();
+            _logger.LogInformation("Refunded {Amount} øre on subscription invoice {InvoiceId}", amount, invoice.Id);
+
+            int? creditNoteId = null;
+            try { creditNoteId = await _invoice.CreditRefundsAsync(invoice.Id); }
+            catch (Exception ex) { _logger.LogError(ex, "The credit note for the refund on invoice {InvoiceId} is made later", invoice.Id); }
 
             return Ok(new { invoice.Id, invoice.AmountInOre, invoice.RefundedInOre, CreditNoteId = creditNoteId });
         }
@@ -244,7 +262,10 @@ namespace garge_api.Controllers
                 Status = SubscriptionStatus.Pending,
                 IsTest = settings.VippsTestMode,
                 ConsentAcceptedAt = DateTime.UtcNow,
-                ConsentIp = IpTruncator.Truncate(HttpContext.Connection.RemoteIpAddress)
+                ConsentIp = IpTruncator.Truncate(HttpContext.Connection.RemoteIpAddress),
+                // Marked until the agreement id is saved, so an agreement whose id never reaches the database is
+                // reported by the charge scheduler.
+                AgreementStopRequestedAt = DateTime.UtcNow
             };
 
             _context.Subscriptions.Add(subscription);
@@ -280,7 +301,22 @@ namespace garge_api.Controllers
             subscription.VippsConfirmationUrl = vippsResponse.VippsConfirmationUrl;
             // The environment the agreement was created in decides which merchant its events come from.
             subscription.IsTest = vippsResponse.IsTest;
-            await _context.SaveChangesAsync();
+            subscription.AgreementStopRequestedAt = null;
+            if (!await SaveAgreementIdAsync(subscription))
+            {
+                // The agreement exists in Vipps, but the database does not have its id. It is stopped now, and the
+                // row is saved as stopped if the database lets it. If not, the row keeps the mark it was created with.
+                SubscriptionAgreementStops.MarkStopped(subscription, DateTime.UtcNow);
+                if (await SubscriptionAgreementStops.StopOneAsync(_vipps, subscription, _logger))
+                    subscription.AgreementStopRequestedAt = null;
+                try { await _context.SaveChangesAsync(); }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Subscription {SubscriptionId} could not be saved as stopped, its Vipps agreement is {AgreementId}",
+                        subscription.Id, vippsResponse.AgreementId);
+                }
+                return StatusCode(502, "Payment provider unavailable.");
+            }
 
             // An account deleted while Vipps created the agreement gets no agreement to accept. A stop that fails
             // keeps the mark, and the charge scheduler tries again.
@@ -307,8 +343,35 @@ namespace garge_api.Controllers
             });
         }
 
-        // Vipps answers a create sent again with the same idempotency key as it answered the first, so a create
-        // whose answer was lost is sent once more to learn its outcome. A refusal is final and is not sent again.
+        // Saves the agreement id Vipps gave, trying once more if the database fails. False when it could not.
+        private async Task<bool> SaveAgreementIdAsync(Subscription subscription)
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    await _context.SaveChangesAsync();
+                    return true;
+                }
+                catch (Exception ex) when (attempt < 2)
+                {
+                    _logger.LogWarning(ex, "Saving the agreement id of subscription {SubscriptionId} failed, it is tried again", subscription.Id);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Saving agreement {AgreementId} of subscription {SubscriptionId} failed",
+                        subscription.VippsAgreementId, subscription.Id);
+                    return false;
+                }
+            }
+        }
+
+        // The Recurring API guide, under Idempotency Key header
+        // (https://developer.vippsmobilepay.com/docs/APIs/recurring-api/recurring-api-guide/), says a request that
+        // failed for a technical reason "can be retried with the same Idempotency-Key" and "you should receive the same
+        // response as if you only sent one request", and that after a 4xx "you will continue to get the same error as
+        // long as you use the same idempotency key". So a create whose answer was lost is sent once more to learn its
+        // outcome, and a refusal is not sent again.
         private async Task<VippsCreateAgreementResponse> CreateAgreementAsync(Product product, string userId, string redirectUrl,
             string msisdn, int unitPriceInOre, int quantity, string idempotencyKey)
         {

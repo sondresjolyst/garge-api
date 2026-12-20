@@ -166,6 +166,72 @@ namespace garge_api.Controllers
             return NoContent();
         }
         /// <summary>
+        /// Clears the agreement stop waiting on a subscription, once its agreement is stopped in the Vipps portal. A
+        /// subscription with an agreement id is cleared only when Vipps says the agreement is stopped or expired. One
+        /// without an agreement id needs the admin to confirm that no agreement of it is active or pending in Vipps.
+        /// </summary>
+        /// <param name="id">The ID of the subscription.</param>
+        /// <param name="dto">The confirmation for a subscription without an agreement id.</param>
+        /// <param name="vipps">The Vipps service, to read the agreement.</param>
+        /// <returns>No content.</returns>
+        [HttpPost("/api/admin/subscriptions/{id:int}/agreement-stop/clear")]
+        [SwaggerOperation(Summary = "Clears the agreement stop waiting on a subscription.")]
+        [SwaggerResponse(204, "No content.")]
+        [SwaggerResponse(400, "A subscription without an agreement id needs the confirmation.")]
+        [SwaggerResponse(404, "Subscription not found.")]
+        [SwaggerResponse(409, "No stop is waiting, or Vipps does not say the agreement has ended.")]
+        public async Task<IActionResult> ClearAgreementStop(int id, [FromBody] ClearAgreementStopDto dto, [FromServices] IVippsService vipps)
+        {
+            var callerUserId = User.GetUserId();
+            var subscription = await _context.Subscriptions.FirstOrDefaultAsync(s => s.Id == id);
+            if (subscription == null) return NotFound(new { message = "Subscription not found." });
+            if (subscription.AgreementStopRequestedAt == null)
+                return Conflict(new { code = "noAgreementStop", message = "No agreement stop is waiting on this subscription." });
+
+            string? status = null;
+            if (!string.IsNullOrEmpty(subscription.VippsAgreementId))
+            {
+                try
+                {
+                    status = (await vipps.GetAgreementAsync(subscription.VippsAgreementId, subscription.IsTest))?.Status;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "ClearAgreementStop could not read the agreement of subscription {SubscriptionId}", id);
+                }
+                if (status is not ("STOPPED" or "EXPIRED"))
+                    return Conflict(new
+                    {
+                        code = "agreementNotEnded",
+                        message = status == null
+                            ? "Vipps did not confirm that the agreement has ended, so the stop stays."
+                            : $"The agreement is {status} in Vipps. Stop it there first."
+                    });
+            }
+            else if (!dto.ConfirmNoAgreement)
+            {
+                return BadRequest(new
+                {
+                    code = "confirmationRequired",
+                    message = "The subscription has no agreement id. Confirm that no agreement of it is active or pending in the Vipps portal."
+                });
+            }
+
+            subscription.AgreementStopRequestedAt = null;
+            subscription.AgreementStopAlertedAt = null;
+            // A subscription whose agreement has ended, or never existed, cannot be activated, so it does not stay pending.
+            if (subscription.Status == SubscriptionStatus.Pending) subscription.Status = SubscriptionStatus.Stopped;
+            subscription.UpdatedAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+
+            _logger.LogInformation("Agreement stop cleared: {@LogData}", new
+            {
+                SubscriptionId = id, AgreementStatus = status ?? "no agreement id, confirmed by the admin", CallerUserId = callerUserId
+            });
+            return NoContent();
+        }
+
+        /// <summary>
         /// Gets the Garge Security alert threshold. Admin only, deliberately off the public settings payload.
         /// </summary>
         [HttpGet("/api/admin/security-settings")]

@@ -28,6 +28,21 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    # The migration and unique index tests run against a real PostgreSQL database.
+    services:
+      postgres:
+        image: postgres:19.0@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      GARGE_TEST_POSTGRES: Host=localhost;Username=postgres;Password=postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

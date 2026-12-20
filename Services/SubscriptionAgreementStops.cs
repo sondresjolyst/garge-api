@@ -9,6 +9,12 @@ namespace garge_api.Services
     /// <summary>Stops Vipps agreements, including those of subscriptions marked with <see cref="Subscription.AgreementStopRequestedAt"/>.</summary>
     public static class SubscriptionAgreementStops
     {
+        /// <summary>
+        /// How long a new subscription may wait for the answer to its create call before its missing agreement id is
+        /// reported. The call takes seconds.
+        /// </summary>
+        public static readonly TimeSpan CreateAnswerGrace = TimeSpan.FromMinutes(10);
+
         /// <summary>How long a stop may keep failing before the admins are told.</summary>
         public static readonly TimeSpan StopFailingAlertAfter = TimeSpan.FromDays(3);
 
@@ -67,9 +73,9 @@ namespace garge_api.Services
         }
 
         /// <summary>
-        /// STOPPED, EXPIRED or UNKNOWN when Vipps says the agreement has ended or does not exist, so it can never be
-        /// charged. Null when it is active or pending, or when it cannot be read, for example because the access
-        /// token fails.
+        /// STOPPED or EXPIRED when Vipps says the agreement has ended. UNKNOWN when Vipps does not know it, which no
+        /// caller takes as ended, since the call may have gone to the wrong environment. Null when it is active or
+        /// pending, or when it cannot be read, for example because the access token fails.
         /// </summary>
         public static async Task<string?> EndedStatusAsync(IVippsService vipps, Subscription sub, ILogger logger)
         {
