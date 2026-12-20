@@ -62,8 +62,8 @@ namespace garge_api.Controllers
 
         /// <summary>
         /// Every action on a saved rule needs the caller to edit both its sensor and its target. A rule left
-        /// without such a user after a share is revoked or a sensor changes owner does not run, and only an
-        /// admin can delete it, because rules have no creator column.
+        /// without such a user after a share is revoked or a sensor changes owner does not run, and only Admin
+        /// and AutomationAdmin can delete it, because rules have no creator column.
         /// </summary>
         private async Task<bool> CanUseRuleAsync(AutomationRule rule)
             => IsAutomationAdmin() || await CallerCanEditBothAsync(rule.SensorId, rule.TargetId);

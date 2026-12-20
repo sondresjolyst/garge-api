@@ -13,8 +13,9 @@ namespace garge_api.Services
     {
         /// <summary>
         /// Reconciles Garge Security on every sensor such a rule reads. It runs after the change is saved, so it
-        /// never throws, cancellation included: a failure or a cancelled request is logged and the periodic
-        /// reconcile catches up. The caller's response and any handler after it are never lost to it.
+        /// never throws, cancellation included, and the caller's response and any handler after it are never lost
+        /// to it. A failure or a cancelled request is logged. The periodic reconcile catches up only for armed
+        /// sensors, those on short sleep, so a sensor not armed is reconciled again at its next access change.
         /// </summary>
         Task ReconcileRulesTouchingAsync(IReadOnlyCollection<int> sensorIds, CancellationToken ct = default);
     }
@@ -48,11 +49,19 @@ namespace garge_api.Services
                         using var scope = scopes.CreateScope();
                         await scope.ServiceProvider.GetRequiredService<ISecurityModeService>().ReconcileSensorAsync(sensorId, ct);
                     }
+                    catch (OperationCanceledException ex)
+                    {
+                        logger.LogDebug(ex, "Garge Security reconcile cancelled for sensor {SensorId}", sensorId);
+                    }
                     catch (Exception ex)
                     {
                         logger.LogWarning(ex, "Garge Security reconcile failed for sensor {SensorId}", sensorId);
                     }
                 }
+            }
+            catch (OperationCanceledException ex)
+            {
+                logger.LogDebug(ex, "Garge Security reconcile after an access change was cancelled");
             }
             catch (Exception ex)
             {
