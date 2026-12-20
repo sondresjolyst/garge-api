@@ -156,33 +156,12 @@ namespace garge_api.Services
             var start = period.StartedAt;
             var end = period.EndedAt ?? DateTime.UtcNow;
 
-            var exclusive = await _db.SwitchData
+            var exclusive = _db.SwitchData
                 .Where(sd => sd.SwitchId == switchId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SwitchOwnershipPeriods.Any(q => q.Id != period.Id && q.SwitchId == switchId && !q.FromShare
-                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)))
-                .OrderBy(sd => sd.Timestamp)
-                .ToListAsync(ct);
-
-            var moved = 0;
-            if (exclusive.Count > 0)
-            {
-                var switchEntity = await _db.Switches.FirstOrDefaultAsync(s => s.Id == switchId, ct);
-                var series = new AnonymizedSeries
-                {
-                    SourceType = switchEntity?.Type ?? SwitchTypes.Socket,
-                    AnonymizedAt = DateTime.UtcNow
-                };
-                _db.AnonymizedSeries.Add(series);
-                await _db.SaveChangesAsync(ct);
-
-                foreach (var sd in exclusive)
-                {
-                    if (!TryParseValue(sd.Value, out var value)) continue;
-                    _db.AnonymizedReadings.Add(new AnonymizedReading { SeriesId = series.Id, Value = value, Timestamp = sd.Timestamp });
-                    moved++;
-                }
-                _db.SwitchData.RemoveRange(exclusive);
-            }
+                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
+            var switchType = await _db.Switches.Where(s => s.Id == switchId).Select(s => s.Type).FirstOrDefaultAsync(ct);
+            var moved = await MoveSwitchReadingsAsync(exclusive, switchType ?? SwitchTypes.Socket, ct);
 
             _db.SwitchOwnershipPeriods.Remove(period);
             await _db.SaveChangesAsync(ct);
@@ -197,35 +176,51 @@ namespace garge_api.Services
             if (switchEntity == null) return 0;
 
             var foundBy = _db.DiscoveredDevices.Where(dd => dd.Target == switchEntity.Name).Select(dd => dd.DiscoveredBy);
-            var readings = await _db.SwitchData
+            var readings = _db.SwitchData
                 .Where(sd => sd.SwitchId == switchId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SwitchOwnershipPeriods.Any(q => q.SwitchId == switchId && !q.FromShare
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt))
                     && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare
                         && _db.Sensors.Any(s => s.Id == q.SensorId && foundBy.Contains(s.ParentName))
-                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)))
-                .OrderBy(sd => sd.Timestamp)
-                .ToListAsync(ct);
+                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
+            var moved = await MoveSwitchReadingsAsync(readings, switchEntity.Type, ct);
 
+            _logger.LogInformation("Anonymized switch {SwitchId} window: moved {Moved} readings", switchId, moved);
+            return moved;
+        }
+
+        internal const int SwitchReadingsPerChunk = 5000;
+
+        /// <summary>
+        /// Moves the switch readings the query matches into one anonymized series, a chunk at a time in timestamp
+        /// order, and saves after each chunk. Moved rows leave the query, so each chunk reads the next ones.
+        /// Returns the number of readings moved.
+        /// </summary>
+        private async Task<int> MoveSwitchReadingsAsync(IQueryable<Models.Switch.SwitchData> readings, string sourceType, CancellationToken ct)
+        {
+            AnonymizedSeries? series = null;
             var moved = 0;
-            if (readings.Count > 0)
+            while (true)
             {
-                var series = new AnonymizedSeries { SourceType = switchEntity.Type, AnonymizedAt = DateTime.UtcNow };
-                _db.AnonymizedSeries.Add(series);
-                await _db.SaveChangesAsync(ct);
+                var chunk = await readings.OrderBy(sd => sd.Timestamp).ThenBy(sd => sd.Id).Take(SwitchReadingsPerChunk).ToListAsync(ct);
+                if (chunk.Count == 0) return moved;
 
-                foreach (var sd in readings)
+                if (series == null)
+                {
+                    series = new AnonymizedSeries { SourceType = sourceType, AnonymizedAt = DateTime.UtcNow };
+                    _db.AnonymizedSeries.Add(series);
+                    await _db.SaveChangesAsync(ct);
+                }
+
+                foreach (var sd in chunk)
                 {
                     if (!TryParseValue(sd.Value, out var value)) continue;
                     _db.AnonymizedReadings.Add(new AnonymizedReading { SeriesId = series.Id, Value = value, Timestamp = sd.Timestamp });
                     moved++;
                 }
-                _db.SwitchData.RemoveRange(readings);
+                _db.SwitchData.RemoveRange(chunk);
                 await _db.SaveChangesAsync(ct);
             }
-
-            _logger.LogInformation("Anonymized switch {SwitchId} window: moved {Moved} readings", switchId, moved);
-            return moved;
         }
 
         /// <summary>Numeric for every source: parses sensor numbers; maps switch on/true → 1, off/false → 0.</summary>

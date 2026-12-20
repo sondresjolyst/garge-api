@@ -259,8 +259,7 @@ namespace garge_api.Controllers
                 // Open an ownership period that bounds which telemetry this user may read. The
                 // first-ever owner starts at the epoch sentinel (sees all history); every later
                 // (resale) owner starts now, so they never see the previous owner's readings.
-                var firstEverOwner = !sensor.HasBeenClaimed;
-                sensor.HasBeenClaimed = true;
+                var firstEverOwner = await FirstClaim.MarkSensorAsync(_context, sensor);
                 _context.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod
                 {
                     UserId = token.UserId,
@@ -293,8 +292,7 @@ namespace garge_api.Controllers
                 // Open a direct ownership period that bounds which telemetry this user may read. The
                 // first-ever owner starts at the epoch sentinel (sees all history); every later
                 // (resale) owner starts now, so they never see the previous owner's readings.
-                var firstEverOwner = !switchEntity.HasBeenClaimed;
-                switchEntity.HasBeenClaimed = true;
+                var firstEverOwner = await FirstClaim.MarkSwitchAsync(_context, switchEntity);
                 _context.SwitchOwnershipPeriods.Add(new SwitchOwnershipPeriod
                 {
                     UserId = token.UserId,

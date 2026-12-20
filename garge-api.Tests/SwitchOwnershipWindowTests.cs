@@ -125,6 +125,7 @@ public class SwitchOwnershipWindowTests : ControllerTestBase
         var period = Assert.Single(db.SwitchOwnershipPeriods.Where(p => p.UserId == "user-A"));
         Assert.Equal(SwitchOwnershipPeriod.FirstOwnerStart, period.StartedAt);
         Assert.Null(period.EndedAt);
+        Assert.True(db.Switches.Single().HasBeenClaimed);
     }
 
     [Fact]

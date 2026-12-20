@@ -233,6 +233,9 @@ public class RetentionPurgePostgresTests : ControllerTestBase
         AddUser(db, "viewer");
         AddSensor(db, 1, "gw");
         AddSensor(db, 2, "gw2");
+        AddSensor(db, 3, "gw3");
+        // Sensor 3 has readings but no period or member, so nothing says whether someone claimed it.
+        db.SensorData.Add(new SensorData { SensorId = 3, Value = "12.5", Timestamp = Day0 });
         db.UserSensors.AddRange(
             new UserSensor { UserId = "owner", SensorId = 1, IsOwner = true },
             new UserSensor { UserId = "viewer", SensorId = 1, IsOwner = false });
@@ -246,7 +249,7 @@ public class RetentionPurgePostgresTests : ControllerTestBase
         await db.Database.ExecuteSqlRawAsync(garge_api.Migrations.SharePeriodsAndFirstClaim.BackfillSql, Ct);
 
         db.ChangeTracker.Clear();
-        Assert.Equal(new[] { (1, true), (2, false) },
+        Assert.Equal(new[] { (1, true), (2, false), (3, true) },
             (await db.Sensors.OrderBy(s => s.Id).Select(s => new { s.Id, s.HasBeenClaimed }).ToListAsync(Ct)).Select(s => (s.Id, s.HasBeenClaimed)));
         var periods = await db.SensorOwnershipPeriods.OrderBy(p => p.UserId).ThenBy(p => p.StartedAt).ToListAsync(Ct);
         Assert.Equal(new[] { ("owner", false), ("viewer", false), ("viewer", true) }, periods.Select(p => (p.UserId, p.FromShare)));
@@ -261,4 +264,73 @@ public class RetentionPurgePostgresTests : ControllerTestBase
         hub.SetupGet(h => h.Clients).Returns(clients.Object);
         return hub.Object;
     }
+
+    [Fact]
+    public Task Backfill_Switches_MarksClaimedOnesAndOpenSharePeriods() => RunAsync(async (db, _) =>
+    {
+        // Switch 10 has an owner and a viewer, switch 20 has only readings, switch 30 has nothing.
+        AddUser(db, "owner");
+        AddUser(db, "viewer");
+        foreach (var id in new[] { 10, 20, 30 })
+            db.Switches.Add(new Switch { Id = id, Name = $"sock{id}", Type = "socket", Role = "switch" });
+        db.UserSwitches.AddRange(
+            new UserSwitch { UserId = "owner", SwitchId = 10, IsOwner = true },
+            new UserSwitch { UserId = "viewer", SwitchId = 10, IsOwner = false });
+        db.SwitchOwnershipPeriods.AddRange(
+            new SwitchOwnershipPeriod { UserId = "owner", SwitchId = 10, StartedAt = SwitchOwnershipPeriod.FirstOwnerStart },
+            new SwitchOwnershipPeriod { UserId = "viewer", SwitchId = 10, StartedAt = Day0.AddDays(2) },
+            new SwitchOwnershipPeriod { UserId = "viewer", SwitchId = 10, StartedAt = Day0, EndedAt = Day0.AddDays(1) });
+        db.SwitchData.Add(new SwitchData { SwitchId = 20, Value = "on", Timestamp = Day0 });
+        await db.SaveChangesAsync(Ct);
+        await db.Database.ExecuteSqlRawAsync("""UPDATE "Switches" SET "HasBeenClaimed" = FALSE; UPDATE "SwitchOwnershipPeriods" SET "FromShare" = FALSE;""", Ct);
+
+        await db.Database.ExecuteSqlRawAsync(garge_api.Migrations.SharePeriodsAndFirstClaim.BackfillSql, Ct);
+
+        db.ChangeTracker.Clear();
+        Assert.Equal(new[] { (10, true), (20, true), (30, false) },
+            (await db.Switches.OrderBy(s => s.Id).Select(s => new { s.Id, s.HasBeenClaimed }).ToListAsync(Ct)).Select(s => (s.Id, s.HasBeenClaimed)));
+        var periods = await db.SwitchOwnershipPeriods.OrderBy(p => p.UserId).ThenBy(p => p.StartedAt).ToListAsync(Ct);
+        Assert.Equal(new[] { ("owner", false), ("viewer", false), ("viewer", true) }, periods.Select(p => (p.UserId, p.FromShare)));
+    });
+
+    [Fact]
+    public Task FirstClaim_TwoClaimsAtOnce_OnlyOneIsTheFirst() => RunAsync(async (db, options) =>
+    {
+        db.Sensors.Add(new Sensor { Id = 1, Name = "gw_voltage", Type = "voltage", Role = "sensor", RegistrationCode = "rc1", DefaultName = "Battery", ParentName = "gw" });
+        db.Switches.Add(new Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch" });
+        await db.SaveChangesAsync(Ct);
+
+        async Task<(bool Sensor, bool Switch)> ClaimAsync()
+        {
+            await using var claimer = new ApplicationDbContext(options);
+            var sensor = await claimer.Sensors.SingleAsync(Ct);
+            var socket = await claimer.Switches.SingleAsync(Ct);
+            return (await FirstClaim.MarkSensorAsync(claimer, sensor, Ct), await FirstClaim.MarkSwitchAsync(claimer, socket, Ct));
+        }
+
+        var results = await Task.WhenAll(ClaimAsync(), ClaimAsync());
+
+        Assert.Single(results, r => r.Sensor);
+        Assert.Single(results, r => r.Switch);
+    });
+
+    [Fact]
+    public Task AnonymizeSwitchPeriod_MoreReadingsThanOneChunk_MovesThemAllIntoOneSeries() => RunAsync(async (db, _) =>
+    {
+        AddUser(db, "owner");
+        db.Switches.Add(new Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch" });
+        var period = new SwitchOwnershipPeriod { UserId = "owner", SwitchId = 10, StartedAt = Day0 };
+        db.SwitchOwnershipPeriods.Add(period);
+        var count = AnonymizationService.SwitchReadingsPerChunk + 1;
+        db.SwitchData.AddRange(Enumerable.Range(0, count)
+            .Select(i => new SwitchData { SwitchId = 10, Value = i % 2 == 0 ? "on" : "off", Timestamp = Day0.AddMinutes(i) }));
+        await db.SaveChangesAsync(Ct);
+
+        var moved = await new AnonymizationService(db, NullLogger<AnonymizationService>.Instance).AnonymizeSwitchPeriodAsync(period.Id, Ct);
+
+        Assert.Equal(count, moved);
+        Assert.Empty(await db.SwitchData.ToListAsync(Ct));
+        Assert.Equal(count, await db.AnonymizedReadings.CountAsync(Ct));
+        Assert.Equal(1, await db.AnonymizedSeries.CountAsync(Ct));
+    });
 }

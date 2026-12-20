@@ -9,17 +9,19 @@ public partial class SharePeriodsAndFirstClaim : Migration
 {
     /// <summary>
     /// Marks the devices that have been claimed and the open periods that a share opened. A device counts as
-    /// claimed when it has, or once had, an ownership period or a member, which matches how the first claim was told
-    /// apart before the flag existed. An open period of a user who holds the device through a share today was opened
+    /// claimed when it has, or once had, an ownership period or a member, or has readings. Readings with no period
+    /// or member left say nothing about whether someone owned them, so the next claim starts at claim time. An open period of a user who holds the device through a share today was opened
     /// by that share. A closed period cannot be told apart from an ended ownership, so it stays an owner's period.
     /// </summary>
     internal const string BackfillSql = """
             UPDATE "Sensors" s SET "HasBeenClaimed" = TRUE
             WHERE EXISTS (SELECT 1 FROM "SensorOwnershipPeriods" p WHERE p."SensorId" = s."Id")
-               OR EXISTS (SELECT 1 FROM "UserSensors" us WHERE us."SensorId" = s."Id");
+               OR EXISTS (SELECT 1 FROM "UserSensors" us WHERE us."SensorId" = s."Id")
+               OR EXISTS (SELECT 1 FROM "SensorData" d WHERE d."SensorId" = s."Id");
             UPDATE "Switches" w SET "HasBeenClaimed" = TRUE
             WHERE EXISTS (SELECT 1 FROM "SwitchOwnershipPeriods" p WHERE p."SwitchId" = w."Id")
-               OR EXISTS (SELECT 1 FROM "UserSwitches" us WHERE us."SwitchId" = w."Id");
+               OR EXISTS (SELECT 1 FROM "UserSwitches" us WHERE us."SwitchId" = w."Id")
+               OR EXISTS (SELECT 1 FROM "SwitchData" d WHERE d."SwitchId" = w."Id");
             UPDATE "SensorOwnershipPeriods" p SET "FromShare" = TRUE
             WHERE p."EndedAt" IS NULL
               AND EXISTS (SELECT 1 FROM "UserSensors" us

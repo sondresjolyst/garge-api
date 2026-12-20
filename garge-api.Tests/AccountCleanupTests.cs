@@ -1,3 +1,4 @@
+using garge_api.Helpers;
 using garge_api.Hubs;
 using garge_api.Models;
 using garge_api.Models.Push;
@@ -405,5 +406,31 @@ public class AccountCleanupTests : ControllerTestBase
         Assert.Equal((true, SubscriptionStatus.Stopped), seenAtStop);
         using var check = provider.CreateScope();
         Assert.Null(check.ServiceProvider.GetRequiredService<ApplicationDbContext>().Subscriptions.Single().AgreementStopRequestedAt);
+    }
+
+    [Fact]
+    public async Task Erasing_a_sharee_of_a_sensor_no_owner_has_on_changes_nothing_another_sharee_can_read()
+    {
+        // The owner of sensor 1 deleted their account, which leaves the shares of "v" and "w". No owner has the
+        // sensor on, so neither can read it, before or after "v" deletes their account too.
+        using var db = CreateDbContext();
+        var user = MakeDbUser();
+        var start = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        db.Sensors.Add(new Sensor { Id = 1, Name = "garge_volt", Type = "voltage", Role = "sensor", RegistrationCode = "rc", DefaultName = "Battery", ParentName = "gw" });
+        db.UserSensors.AddRange(
+            new UserSensor { UserId = user.Id, SensorId = 1, IsOwner = false },
+            new UserSensor { UserId = "w", SensorId = 1, IsOwner = false });
+        db.SensorOwnershipPeriods.AddRange(
+            new SensorOwnershipPeriod { UserId = user.Id, SensorId = 1, StartedAt = start, FromShare = true },
+            new SensorOwnershipPeriod { UserId = "w", SensorId = 1, StartedAt = start, FromShare = true });
+        db.SensorData.Add(new SensorData { SensorId = 1, Value = "12.5", Timestamp = start.AddDays(1) });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        Assert.Contains(1, await db.SensorsOffForUserAsync("w", [1], TestContext.Current.CancellationToken));
+
+        await Eraser(db).EraseAsync(user, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        Assert.Contains(1, await db.SensorsOffForUserAsync("w", [1], TestContext.Current.CancellationToken));
+        Assert.Single(db.SensorOwnershipPeriods, p => p.UserId == "w");
     }
 }
