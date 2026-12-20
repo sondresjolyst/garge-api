@@ -159,7 +159,7 @@ namespace garge_api.Controllers
             var sensors = await _context.UserSensors
                 .Where(us => us.UserId == id)
                 .Join(_context.Sensors, us => us.SensorId, s => s.Id,
-                    (us, s) => new { s.Id, s.DefaultName, s.Type })
+                    (us, s) => new { s.Id, s.DefaultName, s.Type, us.IsOwner })
                 .ToListAsync();
 
             var switchCustomNames = await _context.UserSwitchCustomNames
@@ -191,6 +191,12 @@ namespace garge_api.Controllers
             var sensorIds = sensors.Select(s => s.Id).ToList();
             var switchIds = switches.Select(sw => sw.Id).ToList();
 
+            // An owner always gets their own readings. A shared sensor's readings are left out while no
+            // owner has it on, as the read endpoints hide them too.
+            var hiddenSharedIds = await _context.SensorsOffForUserAsync(
+                id, sensors.Where(s => !s.IsOwner).Select(s => s.Id).ToList());
+            var readingSensorIds = sensorIds.Where(sid => !hiddenSharedIds.Contains(sid)).ToList();
+
             var sensorActivities = await _context.SensorActivities
                 .Where(a => a.UserId == id)
                 .OrderBy(a => a.ActivityDate)
@@ -206,7 +212,7 @@ namespace garge_api.Controllers
             // owned, not a previous owner's readings on a re-claimed device. Same boundary as the read
             // endpoints — see OwnershipWindowQueryExtensions.
             var sensorReadings = await _context.SensorData
-                .Where(sd => sensorIds.Contains(sd.SensorId))
+                .Where(sd => readingSensorIds.Contains(sd.SensorId))
                 .WithinSensorOwnership(_context, id)
                 .OrderBy(sd => sd.Timestamp)
                 .Select(sd => new { sd.SensorId, sd.Value, sd.Timestamp })
@@ -220,7 +226,7 @@ namespace garge_api.Controllers
                 .ToListAsync();
 
             var batteryHealth = await _context.BatteryHealthData
-                .Where(bh => sensorIds.Contains(bh.SensorId))
+                .Where(bh => readingSensorIds.Contains(bh.SensorId))
                 .WithinSensorOwnership(_context, id)
                 .OrderBy(bh => bh.Timestamp)
                 .ToListAsync();
@@ -234,7 +240,7 @@ namespace garge_api.Controllers
                 .ToList();
 
             var batteryCharges = await _context.BatteryChargeEvents
-                .Where(e => sensorIds.Contains(e.SensorId))
+                .Where(e => readingSensorIds.Contains(e.SensorId))
                 .WithinSensorOwnership(_context, id)
                 .OrderBy(e => e.StartedAt)
                 .ToListAsync();

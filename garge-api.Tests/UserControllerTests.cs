@@ -397,4 +397,42 @@ public class UserControllerTests : ControllerTestBase
 
         Assert.Empty(json.RootElement.GetProperty("AutomationRules").EnumerateArray());
     }
+
+    [Fact]
+    public async Task ExportData_SharedSensorNoOwnerHasOn_LeavesOutItsReadings_KeepsTheRest()
+    {
+        // Sensor 1 is shared with the caller and its only owner has it off. Sensor 2 is the caller's own and
+        // turned off. Sensor 3 is shared with the caller and its owner has it on.
+        using var db = CreateDbContext();
+        var start = new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
+        db.UserProfiles.Add(new UserProfile { Id = "user-1", User = MakeDbUser() });
+        foreach (var id in new[] { 1, 2, 3 })
+        {
+            db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = id, Name = $"v{id}", Type = "voltage", Role = "sensor", RegistrationCode = $"rc{id}", DefaultName = "Battery", ParentName = $"gw{id}" });
+            db.SensorOwnershipPeriods.Add(new garge_api.Models.Sensor.SensorOwnershipPeriod { UserId = "user-1", SensorId = id, StartedAt = start });
+            db.SensorData.Add(new garge_api.Models.Sensor.SensorData { SensorId = id, Value = "12.6", Timestamp = start.AddHours(1) });
+            db.BatteryHealthData.Add(new garge_api.Models.Sensor.BatteryHealth { SensorId = id, CurrentVoltage = 12.6f, Timestamp = start.AddHours(2) });
+            db.BatteryChargeEvents.Add(new garge_api.Models.Sensor.BatteryChargeEvent { SensorId = id, StartedAt = start.AddDays(1), EndedAt = start.AddDays(2), PeakVoltage = 14.4f, RestingAtTime = 12.4f, DurationMinutes = 1440, IsFull = true });
+        }
+        db.UserSensors.AddRange(
+            new garge_api.Models.Sensor.UserSensor { UserId = "owner", SensorId = 1, IsOwner = true, SuspendedAt = start },
+            new garge_api.Models.Sensor.UserSensor { UserId = "user-1", SensorId = 1, IsOwner = false, Permission = SharePermission.Read },
+            new garge_api.Models.Sensor.UserSensor { UserId = "user-1", SensorId = 2, IsOwner = true, SuspendedAt = start },
+            new garge_api.Models.Sensor.UserSensor { UserId = "owner", SensorId = 3, IsOwner = true },
+            new garge_api.Models.Sensor.UserSensor { UserId = "user-1", SensorId = 3, IsOwner = false, Permission = SharePermission.Read });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        MockUserManager.Setup(m => m.FindByIdAsync("user-1")).ReturnsAsync(MakeDbUser());
+
+        var result = Assert.IsType<OkObjectResult>(await CreateUserController(db).ExportData("user-1"));
+        var json = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+        var sensors = json.RootElement.GetProperty("Sensors").EnumerateArray()
+            .ToDictionary(s => s.GetProperty("Id").GetInt32(), s => (
+                Readings: s.GetProperty("Readings").GetArrayLength(),
+                Health: s.GetProperty("BatteryHealth").GetArrayLength(),
+                Charges: s.GetProperty("BatteryCharges").GetArrayLength()));
+
+        Assert.Equal((0, 0, 0), sensors[1]);
+        Assert.Equal((1, 1, 1), sensors[2]);
+        Assert.Equal((1, 1, 1), sensors[3]);
+    }
 }
