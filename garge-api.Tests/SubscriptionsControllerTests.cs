@@ -1876,4 +1876,62 @@ public class SubscriptionsControllerTests : ControllerTestBase
 
         Assert.Equal(19900, Assert.Single(Assert.IsType<List<AdminSubscriptionResponseDto>>(ok.Value)).PriceInOre);
     }
+
+    [Fact]
+    public async Task Initiate_AccountDeletedWhileTheAgreementIsCreated_StopsTheAgreement()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = MockVipps();
+        vipps.Setup(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(),
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()))
+            .Callback(() =>
+            {
+                db.Users.Single().IsDeleted = true;
+                db.SaveChanges();
+            })
+            .ReturnsAsync(new VippsCreateAgreementResponse { AgreementId = "agr_new", VippsConfirmationUrl = "https://vipps.no/confirm/agr_new" });
+
+        var result = await CreateController(db, vipps: vipps).InitiateSubscription(
+            new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+
+        Assert.IsType<ConflictObjectResult>(result);
+        vipps.Verify(v => v.CancelAgreementAsync("agr_new", It.IsAny<string>(), It.IsAny<bool?>()), Times.Once);
+        var sub = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+        Assert.Null(sub.AgreementStopRequestedAt);
+    }
+
+    [Fact]
+    public async Task Webhook_ActivatedForAPendingSubscriptionOfADeletedAccount_StopsIt_AndTellsTheAdmins()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L", IsDeleted = true });
+        var sub = new Subscription { UserId = "user-1", ProductId = 1, VippsAgreementId = "agr_gone", Status = SubscriptionStatus.Pending };
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var notifier = await AdminNotifierAsync(db);
+        var subEmail = new Mock<ISubscriptionEmailService>();
+        var vipps = MockVipps();
+        vipps.Setup(v => v.GetAgreementAsync("agr_gone", It.IsAny<bool?>())).ReturnsAsync(new VippsAgreement { Id = "agr_gone", Status = "ACTIVE" });
+
+        var ctrl = CreateWebhook(db, vipps: vipps, settings: new AppSettings { Id = 1, VippsSubscriptionWebhookSecret = "secret" },
+            subEmail: subEmail.Object, notifier: notifier.Object);
+        SetupValidWebhookRequest(ctrl, JsonSerializer.Serialize(new
+        {
+            agreementId = "agr_gone", msn = "msn-prod", eventId = "evt-gone",
+            eventType = "recurring.agreement-activated.v1", occurred = DateTime.UtcNow
+        }));
+        Assert.Equal(200, await ctrl.Webhook());
+
+        var updated = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, updated.Status);
+        Assert.NotNull(updated.AgreementStopRequestedAt);
+        Assert.Null(updated.StartDate);
+        subEmail.Verify(e => e.SendActivatedAsync(It.IsAny<int>()), Times.Never);
+        notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription",
+            It.Is<string>(m => m.Contains("whose account is deleted") && m.Contains("initial charge")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
 }

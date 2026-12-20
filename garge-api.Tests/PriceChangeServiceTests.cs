@@ -534,4 +534,47 @@ public class PriceChangeServiceTests
         Assert.Equal(2900, (await h.Db.Subscriptions.SingleAsync(s => s.Id == cheap.Id, Ct)).UnitPriceInOre);
         Assert.Empty(h.Db.PriceChangeNotices);
     }
+
+    private static async Task AddDeletedOwnerAsync(Harness h, Subscription sub)
+    {
+        h.Db.Users.Add(new User { Id = "gone", UserName = "gone", Email = "gone@x", FirstName = "F", LastName = "L", IsDeleted = true, DeletedAt = Start.UtcDateTime.AddMonths(-1) });
+        sub.UserId = "gone";
+        await h.Db.SaveChangesAsync(Ct);
+    }
+
+    [Fact]
+    public async Task Sweep_ADeletedAccount_GetsNoNotice()
+    {
+        var h = Create();
+        await AddProductAsync(h);
+        var live = await AddSubAsync(h, agreement: "live");
+        await AddDeletedOwnerAsync(h, await AddSubAsync(h, agreement: "gone"));
+        await ScheduleAsync(h);
+
+        await h.Service.SweepAsync(Ct);
+
+        Assert.Equal(live.Id, (await h.Db.PriceChangeNotices.SingleAsync(Ct)).SubscriptionId);
+        h.Vipps.Verify(v => v.UpdateAgreementMaxAmountAsync("gone", It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Sweep_ANoticeWaitingWhenTheAccountIsDeleted_IsNotSent()
+    {
+        var h = Create();
+        await AddProductAsync(h);
+        var sub = await AddSubAsync(h);
+        await ScheduleAsync(h);
+        h.Email.Setup(e => e.SendPriceChangeNoticeAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<DateTime>()))
+            .ReturnsAsync(false);
+        await h.Service.SweepAsync(Ct);
+        await AddDeletedOwnerAsync(h, sub);
+        h.Vipps.Invocations.Clear();
+        h.Email.Invocations.Clear();
+
+        await h.Service.SweepAsync(Ct);
+
+        h.Vipps.Verify(v => v.UpdateAgreementMaxAmountAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
+        h.Email.Verify(e => e.SendPriceChangeNoticeAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<DateTime>()), Times.Never);
+        Assert.Null((await h.Db.PriceChangeNotices.SingleAsync(Ct)).NotifiedAt);
+    }
 }

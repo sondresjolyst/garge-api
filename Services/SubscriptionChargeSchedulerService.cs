@@ -81,10 +81,11 @@ namespace garge_api.Services
                 foreach (var sub in due)
                 {
                     // The list was read before the Vipps calls of earlier subscriptions. A deletion or a cancel
-                    // may have stopped this one since.
+                    // may have stopped this one since, or deleted its account.
                     await db.Entry(sub).ReloadAsync(stoppingToken);
                     if (sub.Status != SubscriptionStatus.Active || sub.FailedChargeAttempts >= SubscriptionCharges.MaxAttempts) continue;
                     if (sub.Product == null || !sub.NextChargeDate.HasValue) continue;
+                    if (await db.Users.AnyAsync(u => u.Id == sub.UserId && u.IsDeleted, stoppingToken)) continue;
                     if (!_vippsOpts.IsConfigured(sub.IsTest))
                     {
                         _logger.LogWarning("ChargeScheduler: subscription {SubId} is in the {Environment} environment, which has no Vipps credentials",

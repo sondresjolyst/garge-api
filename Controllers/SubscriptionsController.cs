@@ -271,9 +271,10 @@ namespace garge_api.Controllers
             var redirectUrl = $"{_appOpts.FrontendBaseUrl}/profile/billing/return?subscriptionId={subscription.Id}";
             var idempotencyKey = $"sub-{subscription.Id}";
 
+            VippsCreateAgreementResponse vippsResponse;
             try
             {
-                var vippsResponse = await _vipps.CreateAgreementAsync(
+                vippsResponse = await _vipps.CreateAgreementAsync(
                     product, userId, redirectUrl, msisdn, unitPriceInOre, dto.Quantity, idempotencyKey);
 
                 subscription.VippsAgreementId = vippsResponse.AgreementId;
@@ -281,16 +282,6 @@ namespace garge_api.Controllers
                 // The environment the agreement was created in decides which merchant its events come from.
                 subscription.IsTest = vippsResponse.IsTest;
                 await _context.SaveChangesAsync();
-
-                _logger.LogInformation("Subscription {SubscriptionId} initiated for user {UserId}",
-                    subscription.Id, userId);
-
-                return Ok(new InitiateSubscriptionResponseDto
-                {
-                    SubscriptionId = subscription.Id,
-                    VippsAgreementId = vippsResponse.AgreementId,
-                    VippsConfirmationUrl = vippsResponse.VippsConfirmationUrl
-                });
             }
             catch (Exception ex)
             {
@@ -299,6 +290,30 @@ namespace garge_api.Controllers
                 _logger.LogError(ex, "Vipps agreement creation failed for user {UserId}", userId);
                 return StatusCode(502, "Payment provider unavailable.");
             }
+
+            // An account deleted while Vipps created the agreement gets no agreement to accept. A stop that fails
+            // keeps the mark, and the charge scheduler tries again.
+            if (await _context.Users.AnyAsync(u => u.Id == userId && u.IsDeleted))
+            {
+                SubscriptionAgreementStops.MarkStopped(subscription, DateTime.UtcNow);
+                await _context.SaveChangesAsync();
+                if (await SubscriptionAgreementStops.StopOneAsync(_vipps, subscription, _logger))
+                {
+                    subscription.AgreementStopRequestedAt = null;
+                    await _context.SaveChangesAsync();
+                }
+                return Conflict("The account is deleted.");
+            }
+
+            _logger.LogInformation("Subscription {SubscriptionId} initiated for user {UserId}",
+                subscription.Id, userId);
+
+            return Ok(new InitiateSubscriptionResponseDto
+            {
+                SubscriptionId = subscription.Id,
+                VippsAgreementId = vippsResponse.AgreementId,
+                VippsConfirmationUrl = vippsResponse.VippsConfirmationUrl
+            });
         }
 
         /// <summary>Cancels a specific active subscription by ID.</summary>

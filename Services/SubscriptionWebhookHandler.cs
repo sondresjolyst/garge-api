@@ -39,13 +39,17 @@ namespace garge_api.Services
             var wasActive = subscription.Status == SubscriptionStatus.Active;
             var wasStopped = subscription.Status == SubscriptionStatus.Stopped;
             var chargeFailureCounted = false;
+            // An event that starts or charges the subscription of a deleted account is treated as one for a stopped
+            // subscription.
+            var ownerDeleted = payload.EventType is VippsEvents.AgreementActivated or VippsEvents.ChargeCaptured
+                && await db.Users.AnyAsync(u => u.Id == subscription.UserId && u.IsDeleted, cancellationToken);
 
             switch (payload.EventType)
             {
-                case VippsEvents.AgreementActivated when subscription.Status == SubscriptionStatus.Stopped:
-                    // A stopped subscription, for example of a deleted account, is not started again. Its agreement
-                    // is stopped in Vipps instead, by the charge scheduler.
-                    subscription.AgreementStopRequestedAt = DateTime.UtcNow;
+                case VippsEvents.AgreementActivated when subscription.Status == SubscriptionStatus.Stopped || ownerDeleted:
+                    // A stopped subscription, or one of a deleted account, is not started. Its agreement is stopped in
+                    // Vipps instead, by the charge scheduler.
+                    SubscriptionAgreementStops.MarkStopped(subscription, DateTime.UtcNow);
                     logger.LogWarning("Webhook: agreement {AgreementId} activated for stopped subscription {SubscriptionId}, stopping it",
                         payload.AgreementId, subscription.Id);
                     break;
@@ -128,8 +132,8 @@ namespace garge_api.Services
             return VippsWebhookOutcome.Applied(async _ =>
             {
                 await AfterCommitAsync(subscription, payload, occurred, wasActive, chargeFailureCounted);
-                if (wasStopped && payload.EventType is VippsEvents.AgreementActivated or VippsEvents.ChargeCaptured)
-                    await AlertStoppedAsync(subscription, payload);
+                if ((wasStopped || ownerDeleted) && payload.EventType is VippsEvents.AgreementActivated or VippsEvents.ChargeCaptured)
+                    await AlertStoppedAsync(subscription, payload, ownerDeleted);
             });
         }
 
@@ -201,9 +205,9 @@ namespace garge_api.Services
             }
         }
 
-        // A stopped subscription, for example of a deleted account, should never be activated or charged again. The
+        // A stopped subscription, or one of a deleted account, should never be activated or charged again. The
         // admins are told, so a captured charge can be refunded by hand. Nothing is refunded here.
-        private async Task AlertStoppedAsync(Subscription subscription, VippsRecurringEvent payload)
+        private async Task AlertStoppedAsync(Subscription subscription, VippsRecurringEvent payload, bool ownerDeleted)
         {
             // An activation after a stop that went through needs no one. The alert goes out when the agreement is
             // active at Vipps, or cannot be read.
@@ -220,9 +224,10 @@ namespace garge_api.Services
                 }
             }
             var amount = payload.AmountCaptured ?? payload.Amount;
+            var which = ownerDeleted ? "whose account is deleted" : "which is stopped";
             var message = payload.EventType == VippsEvents.ChargeCaptured
-                ? $"Vipps captured {(amount is int ore ? $"{MoneyFormat.Nok(ore)} kr" : "a charge")} for subscription #{subscription.Id}, which is stopped. Check whether it has to be refunded."
-                : $"Vipps activated the agreement of subscription #{subscription.Id}, which is stopped. The agreement is being stopped. Check whether its initial charge has to be refunded.";
+                ? $"Vipps captured {(amount is int ore ? $"{MoneyFormat.Nok(ore)} kr" : "a charge")} for subscription #{subscription.Id}, {which}. Check whether it has to be refunded."
+                : $"Vipps activated the agreement of subscription #{subscription.Id}, {which}. The agreement is being stopped. Check whether its initial charge has to be refunded.";
             try
             {
                 if (!await notifier.NotifyAdminsAsync(db, "Vipps event for a stopped subscription", message, $"garge-stopped-sub-{subscription.Id}"))

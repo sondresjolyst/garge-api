@@ -3,6 +3,8 @@ using garge_api.Models.Shop;
 using garge_api.Models.Subscription;
 using garge_api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Xunit;
 
 namespace garge_api.Tests;
@@ -119,20 +121,25 @@ public class DeletedUserPurgeServiceTests
     [Theory]
     [InlineData(SubscriptionStatus.Active)]
     [InlineData(SubscriptionStatus.Pending)]
-    public async Task Purge_OpenSubscription_HoldsTheUserUntilItIsStopped(SubscriptionStatus status)
+    public async Task Purge_OpenSubscription_IsHeldUntilTheSchedulerHasStoppedItsAgreement(SubscriptionStatus status)
     {
         using var db = NewDb();
         AddDeletedUser(db, "u1");
         var sub = new Subscription { UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, Status = status };
         db.Subscriptions.Add(sub);
         await db.SaveChangesAsync(Ct);
+        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct));
 
+        await SubscriptionAgreementStops.StopOpenOfDeletedAccountsAsync(db, Ct);
         Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct));
         Assert.Single(db.Subscriptions);
 
-        sub.Status = SubscriptionStatus.Stopped;
-        await db.SaveChangesAsync(Ct);
+        var vipps = new Mock<IVippsService>();
+        await SubscriptionAgreementStops.StopAsync(db, vipps.Object, LiveOnly(), await SubscriptionAgreementStops.PendingAsync(db, Ct),
+            NullLogger.Instance, Ct);
+        vipps.Verify(v => v.CancelAgreementAsync("agr-u1", It.IsAny<string>(), false), Times.Once);
         Assert.Equal(1, await DeletedUserPurgeService.PurgeAsync(db, Ct));
+        Assert.Empty(db.Subscriptions);
     }
 
     private static VippsSettings LiveOnly() => new()
@@ -140,51 +147,78 @@ public class DeletedUserPurgeServiceTests
         BaseUrl = "https://api.vipps.no", ClientId = "id", ClientSecret = "s", SubscriptionKey = "k", MerchantSerialNumber = "m",
     };
 
-    [Theory]
-    [InlineData(true, 1)]
-    [InlineData(false, 0)]
-    public async Task Purge_AMarkOlderThan30Days_StopsHolding_OnlyInAnEnvironmentWithoutCredentials(bool isTest, int expectedPurged)
+    private static Mock<ISecurityNotifier> Notifier(ApplicationDbContext db, bool reachesAnAdmin)
     {
-        // Only live credentials are set, so a test subscription cannot be stopped from here.
-        using var db = NewDb();
-        AddDeletedUser(db, "u1");
+        db.Roles.Add(new Microsoft.AspNetCore.Identity.IdentityRole { Id = "role-admin", Name = "Admin", NormalizedName = "ADMIN" });
+        db.UserRoles.Add(new Microsoft.AspNetCore.Identity.IdentityUserRole<string> { UserId = "admin-1", RoleId = "role-admin" });
+        db.SaveChanges();
+        var notifier = new Mock<ISecurityNotifier>();
+        notifier.Setup(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(reachesAnAdmin);
+        return notifier;
+    }
+
+    private static void AddMarkedSub(ApplicationDbContext db, int daysMarked, bool isTest = false) =>
         db.Subscriptions.Add(new Subscription
         {
             UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, IsTest = isTest,
-            Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddDays(-31),
+            Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddDays(-daysMarked),
         });
-        await db.SaveChangesAsync(Ct);
 
-        Assert.Equal(expectedPurged, await DeletedUserPurgeService.PurgeAsync(db, Ct, LiveOnly()));
+    [Theory]
+    [InlineData(false, true, 1)]
+    [InlineData(true, true, 1)]
+    [InlineData(false, false, 0)]
+    public async Task Purge_AMarkOlderThan30Days_IsPurgedOnceTheAdminsAreToldWhichAgreementToStop(bool isTest, bool told, int expectedPurged)
+    {
+        using var db = NewDb();
+        AddDeletedUser(db, "u1");
+        AddMarkedSub(db, 31, isTest);
+        await db.SaveChangesAsync(Ct);
+        var notifier = Notifier(db, told);
+
+        Assert.Equal(expectedPurged, await DeletedUserPurgeService.PurgeAsync(db, Ct, notifier.Object));
         Assert.Equal(1 - expectedPurged, db.Subscriptions.Count());
+        notifier.Verify(n => n.NotifyUserAsync("admin-1", "A Vipps agreement must be stopped by hand", It.Is<string>(m => m.Contains("agr-u1")),
+            It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
-    public async Task Purge_AYoungMark_HoldsTheUser_EvenWithoutCredentials()
+    public async Task Purge_AYoungMark_HoldsTheUser_AndTellsNoOne()
     {
         using var db = NewDb();
         AddDeletedUser(db, "u1");
-        db.Subscriptions.Add(new Subscription
-        {
-            UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, IsTest = true,
-            Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddDays(-29),
-        });
+        AddMarkedSub(db, 29, isTest: true);
         await db.SaveChangesAsync(Ct);
+        var notifier = Notifier(db, true);
 
-        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct, LiveOnly()));
+        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct, notifier.Object));
+        notifier.Verify(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
-    public async Task Purge_WithoutSettings_AnOldMarkStillHolds()
+    public async Task Purge_AnOldMarkWithinRetention_TellsNoOne()
     {
         using var db = NewDb();
         AddDeletedUser(db, "u1");
-        db.Subscriptions.Add(new Subscription
-        {
-            UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, IsTest = true,
-            Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddYears(-2),
-        });
+        AddOrderWithInvoice(db, "u1", DateTime.UtcNow);
+        AddMarkedSub(db, 400);
         await db.SaveChangesAsync(Ct);
+        var notifier = Notifier(db, true);
+
+        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct, notifier.Object));
+        notifier.Verify(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Purge_WithoutANotifier_AnOldMarkStillHolds()
+    {
+        using var db = NewDb();
+        AddDeletedUser(db, "u1");
+        AddMarkedSub(db, 730, isTest: true);
+        await db.SaveChangesAsync(Ct);
+        // There are admins to tell, but no way to tell them.
+        Notifier(db, true);
 
         Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct));
     }

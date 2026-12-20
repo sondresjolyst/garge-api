@@ -44,8 +44,8 @@ namespace garge_api.Services
                         .GetRequiredService<AppKitDailyStats<ApplicationDbContext, DailyStatSnapshot>>()
                         .FreezeMissingDaysAsync(db, stoppingToken);
 
-                    var vipps = scope.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<VippsSettings>>().Value;
-                    var purged = await PurgeAsync(db, stoppingToken, vipps);
+                    var notifier = scope.ServiceProvider.GetRequiredService<ISecurityNotifier>();
+                    var purged = await PurgeAsync(db, stoppingToken, notifier);
                     if (purged > 0)
                         _logger.LogInformation("Purged {Count} soft-deleted user(s) past their retention window", purged);
                 }
@@ -64,8 +64,11 @@ namespace garge_api.Services
         /// orders, order items, invoices, subscriptions and profile. Each user commits independently in
         /// one SaveChanges; an unexpected failure (e.g. a missing FK case) propagates to the caller's
         /// logger after the users already purged are committed. Returns the number of users purged.
+        /// A user with an agreement still to be stopped for longer than <see cref="SubscriptionAgreementStops.MarkHoldsPurge"/>
+        /// is purged only once the admins are told which agreements to stop in the Vipps portal. Without a notifier,
+        /// such a user is kept.
         /// </summary>
-        public static async Task<int> PurgeAsync(ApplicationDbContext db, CancellationToken ct = default, VippsSettings? vipps = null)
+        public static async Task<int> PurgeAsync(ApplicationDbContext db, CancellationToken ct = default, ISecurityNotifier? notifier = null)
         {
             var now = DateTime.UtcNow;
             var deletedUserIds = await db.Users
@@ -76,16 +79,17 @@ namespace garge_api.Services
             var purged = 0;
             foreach (var userId in deletedUserIds)
             {
-                // A Vipps agreement still to be stopped keeps its subscription, so a late activation finds it. The hold
-                // lasts until the stop is confirmed. Only in an environment without credentials, where nothing here can
-                // stop it and the admins were told, does a mark older than 30 days stop holding the purge back. Without
-                // settings every environment counts as one with credentials.
+                // A Vipps agreement still to be stopped keeps its subscription, so the charge scheduler keeps trying
+                // and a late activation finds it. An agreement that has ended clears its mark, so a mark older than 30
+                // days is one Vipps keeps refusing to stop, or one in an environment without credentials. The admins
+                // were told by the scheduler. The hold then ends once they are told again, below, which agreements to
+                // stop by hand, so the account is not kept past its retention for good.
                 var markedSince = now - SubscriptionAgreementStops.MarkHoldsPurge;
                 var marks = await db.Subscriptions
                     .Where(s => s.UserId == userId && s.AgreementStopRequestedAt != null)
-                    .Select(s => new { s.IsTest, s.AgreementStopRequestedAt })
+                    .Select(s => new { s.Id, s.VippsAgreementId, s.IsTest, s.AgreementStopRequestedAt })
                     .ToListAsync(ct);
-                if (marks.Any(m => vipps == null || vipps.IsConfigured(m.IsTest) || m.AgreementStopRequestedAt > markedSince)) continue;
+                if (marks.Any(m => m.AgreementStopRequestedAt > markedSince)) continue;
 
                 // A subscription that has not ended still has an agreement to stop. The charge scheduler stops it and
                 // marks the agreement, which then holds the purge as above.
@@ -102,6 +106,16 @@ namespace garge_api.Services
                     .ToListAsync(ct);
 
                 if (!IsRetentionExpired(invoiceDates, now)) continue;
+
+                if (marks.Count > 0)
+                {
+                    if (notifier == null) continue;
+                    var agreements = string.Join(", ", marks.Select(m => $"{m.VippsAgreementId} ({(m.IsTest ? "test" : "production")}, subscription #{m.Id})"));
+                    if (!await notifier.NotifyAdminsAsync(db, "A Vipps agreement must be stopped by hand",
+                            $"A deleted account is purged now, but these Vipps agreements could not be stopped: {agreements}. Stop them in the Vipps portal.",
+                            $"garge-purge-unstopped-{marks[0].Id}", ct))
+                        continue;
+                }
 
                 await PurgeUserAsync(db, userId, orderIds, subIds, ct);
                 purged++;

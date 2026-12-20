@@ -298,6 +298,8 @@ public class AccountCleanupTests : ControllerTestBase
         using var db = CreateDbContext();
         var sub = Sub("", SubscriptionStatus.Stopped);
         sub.AgreementStopRequestedAt = DateTime.UtcNow;
+        // Created long enough ago that its create call has ended.
+        sub.CreatedAt = DateTime.UtcNow.AddHours(-2);
         db.Subscriptions.Add(sub);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         var vipps = new Mock<IVippsService>();

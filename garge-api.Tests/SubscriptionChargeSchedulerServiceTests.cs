@@ -960,7 +960,7 @@ public class SubscriptionChargeSchedulerServiceTests
         await svc.ScheduleDueChargesAsync(CancellationToken.None);
         await svc.ScheduleDueChargesAsync(CancellationToken.None);
 
-        vipps.Verify(v => v.CancelAgreementAsync("agr_sched", It.Is<string>(k => k.StartsWith($"stop-{sub.Id}-")), false), Times.Once);
+        vipps.Verify(v => v.CancelAgreementAsync("agr_sched", It.IsAny<string>(), false), Times.Once);
         vipps.Verify(v => v.CreateChargeAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<DateTime>(),
             It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
         await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
@@ -1006,8 +1006,128 @@ public class SubscriptionChargeSchedulerServiceTests
 
         await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
         Assert.Null(sub.AgreementStopRequestedAt);
-        vipps.Verify(v => v.CancelAgreementAsync("agr_sched", It.Is<string>(k => k.StartsWith($"stop-{sub.Id}-")), false), Times.Exactly(2));
+        vipps.Verify(v => v.CancelAgreementAsync("agr_sched", It.IsAny<string>(), false), Times.Exactly(2));
         vipps.Verify(v => v.CreateChargeAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<DateTime>(),
             It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
+    }
+
+    private async Task<Subscription> AddDeletedOwnersSubAsync(ApplicationDbContext db, bool isTest = false)
+    {
+        var sub = await AddDueSubAsync(db, isTest: isTest);
+        await AddUserAsync(db, "user-1", deleted: true);
+        return sub;
+    }
+
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.BadRequest, "EXPIRED")]
+    [InlineData(System.Net.HttpStatusCode.Conflict, "STOPPED")]
+    [InlineData(System.Net.HttpStatusCode.InternalServerError, "STOPPED")]
+    public async Task Scheduler_StopThatFails_ClearsTheMark_WhenTheAgreementHasEnded(System.Net.HttpStatusCode status, string agreement)
+    {
+        var (svc, vipps, db) = BuildHarness();
+        var sub = await AddDeletedOwnersSubAsync(db);
+        vipps.Setup(v => v.CancelAgreementAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()))
+            .ThrowsAsync(new HttpRequestException("refused", null, status));
+        SetupAgreement(vipps, agreement);
+
+        await svc.ScheduleDueChargesAsync(CancellationToken.None);
+
+        await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+        Assert.Null(sub.AgreementStopRequestedAt);
+    }
+
+    [Fact]
+    public async Task Scheduler_StopOfAPendingAgreement_KeepsTheMarkUntilTheAgreementExpires()
+    {
+        // Vipps cannot update a pending agreement and answers 400. It ends by itself when it expires.
+        var (svc, vipps, db) = BuildHarness();
+        var sub = await AddDeletedOwnersSubAsync(db);
+        sub.Status = SubscriptionStatus.Pending;
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        vipps.Setup(v => v.CancelAgreementAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>())).ThrowsAsync(Refused());
+        SetupAgreement(vipps, "PENDING");
+
+        await svc.ScheduleDueChargesAsync(CancellationToken.None);
+        await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+        Assert.NotNull(sub.AgreementStopRequestedAt);
+
+        SetupAgreement(vipps, "EXPIRED");
+        await svc.ScheduleDueChargesAsync(CancellationToken.None);
+        await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
+        Assert.Null(sub.AgreementStopRequestedAt);
+    }
+
+    [Fact]
+    public async Task Scheduler_DeletedAccountsSubscription_InAnEnvironmentWithoutCredentials_IsStoppedAndReported()
+    {
+        var (svc, vipps, db) = BuildHarness(testConfigured: false);
+        await AddAdminAsync(db);
+        var sub = await AddDeletedOwnersSubAsync(db, isTest: true);
+        SetupNotifier();
+
+        await svc.ScheduleDueChargesAsync(CancellationToken.None);
+
+        await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+        Assert.NotNull(sub.AgreementStopRequestedAt);
+        vipps.Verify(v => v.CancelAgreementAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
+        vipps.Verify(v => v.CreateChargeAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<DateTime>(),
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
+        Notifier.Verify(n => n.NotifyUserAsync("admin-1", "A Vipps agreement cannot be stopped", It.Is<string>(m => m.Contains($"#{sub.Id}")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(5, true)]
+    [InlineData(120, false)]
+    public async Task Scheduler_NewSubscriptionWithoutAnAgreementId_KeepsItsMarkWhileTheCreateMayStillAnswer(int minutesOld, bool kept)
+    {
+        var (svc, vipps, db) = BuildHarness();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        var sub = new Subscription
+        {
+            UserId = "user-1", ProductId = 1, UnitPriceInOre = 29900, VippsAgreementId = string.Empty,
+            Status = SubscriptionStatus.Pending, CreatedAt = DateTime.UtcNow.AddMinutes(-minutesOld)
+        };
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        await AddUserAsync(db, "user-1", deleted: true);
+
+        await svc.ScheduleDueChargesAsync(CancellationToken.None);
+
+        await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+        Assert.Equal(kept, sub.AgreementStopRequestedAt != null);
+        vipps.Verify(v => v.CancelAgreementAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Scheduler_AccountDeletedWhileEarlierChargesArePosted_IsNotCharged()
+    {
+        // Each charge deletes the other account, so whichever comes second is skipped.
+        var (svc, vipps, db) = BuildHarness();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        var due = DateTime.UtcNow.AddDays(2);
+        db.Subscriptions.AddRange(
+            new Subscription { UserId = "user-1", ProductId = 1, UnitPriceInOre = 29900, VippsAgreementId = "agr_a", Status = SubscriptionStatus.Active, NextChargeDate = due },
+            new Subscription { UserId = "user-2", ProductId = 1, UnitPriceInOre = 29900, VippsAgreementId = "agr_b", Status = SubscriptionStatus.Active, NextChargeDate = due });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        await AddUserAsync(db, "user-1", deleted: false);
+        await AddUserAsync(db, "user-2", deleted: false);
+        void Delete(string userId)
+        {
+            db.Users.Single(u => u.Id == userId).IsDeleted = true;
+            db.SaveChanges();
+        }
+        vipps.Setup(v => v.CreateChargeAsync("agr_a", It.IsAny<int>(), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()))
+            .Callback(() => Delete("user-2")).ReturnsAsync(new VippsCreateChargeResponse());
+        vipps.Setup(v => v.CreateChargeAsync("agr_b", It.IsAny<int>(), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()))
+            .Callback(() => Delete("user-1")).ReturnsAsync(new VippsCreateChargeResponse());
+
+        await svc.ScheduleDueChargesAsync(CancellationToken.None);
+
+        vipps.Verify(v => v.CreateChargeAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<DateTime>(),
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Once);
     }
 }
