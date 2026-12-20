@@ -1,3 +1,4 @@
+using garge_api.Helpers;
 using garge_api.Models;
 using Microsoft.EntityFrameworkCore;
 
@@ -38,7 +39,8 @@ namespace garge_api.Services
                     var ownership = scope.ServiceProvider.GetRequiredService<IDeviceOwnershipService>();
                     var capacity = scope.ServiceProvider.GetRequiredService<ISubscriptionCapacityService>();
                     var rules = scope.ServiceProvider.GetRequiredService<IAutomationRuleReconciler>();
-                    var purged = await PurgeExpiredAsync(db, anonymizer, ownership, capacity, rules, Retention, stoppingToken);
+                    var security = scope.ServiceProvider.GetRequiredService<ISecurityModeService>();
+                    var purged = await PurgeExpiredAsync(db, anonymizer, ownership, capacity, rules, security, Retention, stoppingToken);
                     if (purged > 0)
                         _logger.LogInformation("Purged {Count} sensors suspended beyond the {Days}-day cap", purged, Retention.TotalDays);
                 }
@@ -65,6 +67,7 @@ namespace garge_api.Services
             IDeviceOwnershipService ownership,
             ISubscriptionCapacityService capacity,
             IAutomationRuleReconciler rules,
+            ISecurityModeService security,
             TimeSpan retention,
             CancellationToken ct = default)
         {
@@ -101,22 +104,20 @@ namespace garge_api.Services
                 foreach (var periodId in periodIds)
                     await anonymizer.AnonymizeSensorPeriodAsync(periodId, ct);
 
-                // Force-unclaim: remove ownership and the owner's personal rows for this sensor.
-                db.UserSensors.RemoveRange(db.UserSensors.Where(us => us.UserId == item.UserId && us.SensorId == item.SensorId));
-                db.UserSensorCustomNames.RemoveRange(db.UserSensorCustomNames.Where(x => x.UserId == item.UserId && x.SensorId == item.SensorId));
-                db.UserSensorSecurities.RemoveRange(db.UserSensorSecurities.Where(x => x.UserId == item.UserId && x.SensorId == item.SensorId));
-                db.SensorActivities.RemoveRange(db.SensorActivities.Where(a => a.UserId == item.UserId && a.SensorId == item.SensorId));
-                db.SensorPhotos.RemoveRange(db.SensorPhotos.Where(p => p.UserId == item.UserId && p.SensorId == item.SensorId));
-                db.SensorOfflineNotifications.RemoveRange(db.SensorOfflineNotifications.Where(n => n.UserId == item.UserId && n.SensorId == item.SensorId));
-
-                // As in an owner's unclaim, the people it is shared with lose it too, with their personal rows.
+                // Force-unclaim: remove ownership and the owner's personal rows for this sensor. As in an owner's
+                // unclaim, the people it is shared with lose it too, with their personal rows.
+                await SensorRemoval.RemoveMemberAsync(db, item.SensorId, item.UserId, ct);
                 var viewerIds = await db.UserSensors
                     .Where(us => us.SensorId == item.SensorId && !us.IsOwner)
                     .Select(us => us.UserId)
                     .ToListAsync(ct);
                 foreach (var viewerId in viewerIds)
-                    await RemoveViewerAsync(db, item.SensorId, viewerId, ct);
+                    await SensorRemoval.RemoveMemberAsync(db, item.SensorId, viewerId, ct);
                 await db.SaveChangesAsync(ct);
+
+                // Shares of a socket left with no owner are revoked, and the device gets its settings again.
+                var parentName = await db.Sensors.Where(s => s.Id == item.SensorId).Select(s => s.ParentName).FirstOrDefaultAsync(ct);
+                await SensorRemoval.FinishRemovalAsync(db, ownership, security, parentName, ownerRemoved: true, ct);
 
                 ownership.InvalidateSensor(item.SensorId);
                 // The owner no longer edits this sensor, so rules that relied on that stop running.
@@ -125,23 +126,6 @@ namespace garge_api.Services
             }
 
             return purged;
-        }
-
-        /// <summary>Removes a share and the recipient's personal rows for the sensor, and ends their open periods.</summary>
-        private static async Task RemoveViewerAsync(ApplicationDbContext db, int sensorId, string userId, CancellationToken ct)
-        {
-            db.UserSensors.RemoveRange(db.UserSensors.Where(us => us.UserId == userId && us.SensorId == sensorId));
-            var openPeriods = await db.SensorOwnershipPeriods
-                .Where(p => p.UserId == userId && p.SensorId == sensorId && p.EndedAt == null)
-                .ToListAsync(ct);
-            foreach (var period in openPeriods)
-                period.EndedAt = DateTime.UtcNow;
-            db.UserSensorCustomNames.RemoveRange(db.UserSensorCustomNames.Where(x => x.UserId == userId && x.SensorId == sensorId));
-            db.UserSensorVoltageThresholds.RemoveRange(db.UserSensorVoltageThresholds.Where(x => x.UserId == userId && x.SensorId == sensorId));
-            db.UserSensorSecurities.RemoveRange(db.UserSensorSecurities.Where(x => x.UserId == userId && x.SensorId == sensorId));
-            db.SensorActivities.RemoveRange(db.SensorActivities.Where(a => a.UserId == userId && a.SensorId == sensorId));
-            db.SensorPhotos.RemoveRange(db.SensorPhotos.Where(p => p.UserId == userId && p.SensorId == sensorId));
-            db.SensorOfflineNotifications.RemoveRange(db.SensorOfflineNotifications.Where(n => n.UserId == userId && n.SensorId == sensorId));
         }
     }
 }

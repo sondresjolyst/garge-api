@@ -99,7 +99,7 @@ public class SensorSuspensionTests : ControllerTestBase
 
         var rules = new Mock<IAutomationRuleReconciler>();
         var controller = CreateController(db, "u", rules: rules.Object);
-        // The client hangs up. The suspend is saved, so the reconcile must still run.
+        // The client hangs up. The suspend is saved, so the reconcile must still run, bounded by its own timeout.
         controller.ControllerContext.HttpContext.RequestAborted = new CancellationToken(canceled: true);
 
         var result = await controller.SuspendSensor(1);
@@ -108,7 +108,7 @@ public class SensorSuspensionTests : ControllerTestBase
         Assert.NotNull(db.UserSensors.Single().SuspendedAt);
         // Its rules and Garge Security stop while it is off.
         rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })),
-            It.Is<CancellationToken>(t => !t.IsCancellationRequested)), Times.Once);
+            It.Is<CancellationToken>(t => !t.IsCancellationRequested && t.CanBeCanceled)), Times.Once);
     }
 
     [Fact]
@@ -137,7 +137,7 @@ public class SensorSuspensionTests : ControllerTestBase
         Assert.IsType<OkObjectResult>(result);
         Assert.Null(db.UserSensors.Single().SuspendedAt);
         rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })),
-            It.Is<CancellationToken>(t => !t.IsCancellationRequested)), Times.Once);
+            It.Is<CancellationToken>(t => !t.IsCancellationRequested && t.CanBeCanceled)), Times.Once);
     }
 
     [Fact]

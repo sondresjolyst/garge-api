@@ -64,7 +64,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
             new SensorData { SensorId = 1, Value = "12.6", Timestamp = new DateTime(2021, 1, 2, 0, 0, 0, DateTimeKind.Utc) });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         Assert.Equal(1, purged);
         Assert.Empty(db.UserSensors);                 // force-unclaimed
@@ -83,7 +83,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         db.UserSensorSecurities.Add(new UserSensorSecurity { UserId = "u", SensorId = 1, Enabled = true });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         Assert.Empty(db.UserSensorSecurities);
     }
@@ -98,7 +98,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow.AddDays(-200) });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         Assert.Equal(0, purged);
         Assert.Single(db.UserSensors);
@@ -115,7 +115,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow.AddDays(-200) });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         Assert.Equal(0, purged);
         Assert.Single(db.UserSensors);
@@ -130,7 +130,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow.AddDays(-10) });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         Assert.Equal(0, purged);
         Assert.Single(db.UserSensors);
@@ -145,7 +145,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true, SuspendedAt = null });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         Assert.Equal(0, purged);
         Assert.Single(db.UserSensors);
@@ -163,7 +163,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow.AddDays(-200) });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+        var purged = await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         Assert.Equal(0, purged);
         Assert.Single(db.UserSensors);
@@ -186,7 +186,7 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         var rules = new Mock<IAutomationRuleReconciler>();
 
-        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), rules.Object, SixMonths, TestContext.Current.CancellationToken);
+        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), rules.Object, Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })), It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -205,10 +205,44 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
         db.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod { UserId = "viewer", SensorId = 1, StartedAt = DateTime.UtcNow.AddDays(-300) });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), Mock.Of<ISecurityModeService>(), SixMonths, TestContext.Current.CancellationToken);
 
         Assert.Equal(new[] { "co-owner" }, db.UserSensors.Select(us => us.UserId));
         Assert.Empty(db.UserSensorCustomNames);
         Assert.NotNull(db.SensorOwnershipPeriods.Single(p => p.UserId == "viewer").EndedAt);
+    }
+
+    [Fact]
+    public async Task PurgeExpired_LastOwner_RemovesTheViewersRowsAndTheSocketShareLeftWithNoOwner()
+    {
+        // Sensor 1 is the only owned sensor on device "gw", which found socket 10. The owner shared both.
+        var ct = TestContext.Current.CancellationToken;
+        var db = CreateDbContext();
+        AddUser(db, "u1", optedOut: true);
+        db.Sensors.Add(MakeSensor(1));
+        db.Switches.Add(new garge_api.Models.Switch.Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch" });
+        db.DiscoveredDevices.Add(new garge_api.Models.Mqtt.DiscoveredDevice { DiscoveredBy = "gw", Target = "sock", Type = "socket", Timestamp = DateTime.UtcNow });
+        db.UserSensors.AddRange(
+            new UserSensor { UserId = "u1", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow.AddDays(-200) },
+            new UserSensor { UserId = "viewer", SensorId = 1, IsOwner = false, Permission = SharePermission.Read });
+        db.UserSwitches.Add(new garge_api.Models.Switch.UserSwitch { UserId = "viewer", SwitchId = 10, IsOwner = false, Permission = SharePermission.Edit });
+        db.UserSensorVoltageThresholds.Add(new UserSensorVoltageThreshold { UserId = "viewer", SensorId = 1, WarningVoltage = 12.2, CriticalVoltage = 11.9 });
+        db.UserSensorSecurities.Add(new UserSensorSecurity { UserId = "viewer", SensorId = 1 });
+        db.SensorActivities.Add(new SensorActivity { UserId = "viewer", SensorId = 1, Title = "Winter storage" });
+        db.SensorPhotos.Add(new SensorPhoto { UserId = "viewer", SensorId = 1, Data = "x", ContentType = "image/png" });
+        db.SensorOfflineNotifications.Add(new garge_api.Models.Push.SensorOfflineNotification { UserId = "viewer", SensorId = 1, NotifiedAt = DateTime.UtcNow });
+        await db.SaveChangesAsync(ct);
+        var security = new Mock<ISecurityModeService>();
+
+        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), security.Object, SixMonths, ct);
+
+        Assert.Empty(db.UserSensors);
+        Assert.Empty(db.UserSwitches);
+        Assert.Empty(db.UserSensorVoltageThresholds);
+        Assert.Empty(db.UserSensorSecurities);
+        Assert.Empty(db.SensorActivities);
+        Assert.Empty(db.SensorPhotos);
+        Assert.Empty(db.SensorOfflineNotifications);
+        security.Verify(s => s.RecomputeDeviceAsync("gw", It.IsAny<CancellationToken>()), Times.Once);
     }
 }
