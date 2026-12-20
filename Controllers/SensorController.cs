@@ -681,18 +681,12 @@ namespace garge_api.Controllers
             return Ok(new { message = "Sensor removed from your account." });
         }
 
-        private static readonly TimeSpan ReconcileAfterSaveTimeout = TimeSpan.FromSeconds(30);
-
         /// <summary>
         /// Reconciles the rules touching a sensor after an access change is saved. The token is not tied to the
-        /// request, so a client that hangs up cannot skip it, and the timeout bounds the work. The reconciler logs
-        /// a timeout as a warning.
+        /// request, so a client that hangs up cannot skip it. Database timeouts bound the work.
         /// </summary>
-        private async Task ReconcileAfterSaveAsync(int sensorId)
-        {
-            using var timeout = new CancellationTokenSource(ReconcileAfterSaveTimeout);
-            await _rules.ReconcileRulesTouchingAsync([sensorId], timeout.Token);
-        }
+        private Task ReconcileAfterSaveAsync(int sensorId)
+            => _rules.ReconcileRulesTouchingAsync([sensorId], CancellationToken.None);
 
         /// <summary>Removes one user's membership and personal rows for a sensor. Does not save changes or invalidate the cache.</summary>
         private Task CleanUserSensorDataAsync(int sensorId, string userId)

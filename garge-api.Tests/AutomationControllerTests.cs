@@ -1038,4 +1038,21 @@ public class AutomationControllerTests : ControllerTestBase
 
         Assert.Empty(await ListAsync(CreateControllerInRole(db, RoleNames.AutomationAdmin)));
     }
+
+    [Fact]
+    public async Task AdminFeed_TimerOnARuleWhoseEndsAreEditedByTwoUsers_IsLeftOutWhenTheSensorIsTurnedOff()
+    {
+        // "socket-owner" owns gateway sensor 5, which found socket 10. "battery-owner" owns battery sensor 9.
+        // No one user edits both ends.
+        var db = CreateDbContext();
+        SeedAccessChain(db, "socket-owner", isOwner: true);
+        AddSensor(db, "battery-owner", 9, "hub-9");
+        var rule = MakeRule(targetId: 10, sensorId: 9);
+        RunTimer(rule, DateTime.UtcNow);
+        db.AutomationRules.Add(rule);
+        db.SaveChanges();
+        TurnOff(db, "battery-owner", 9);
+
+        Assert.Empty(await ListAsync(CreateControllerInRole(db, RoleNames.AutomationAdmin)));
+    }
 }
