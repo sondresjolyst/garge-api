@@ -124,21 +124,31 @@ namespace garge_api.Services
             foreach (var charge in keptCharges.Except(chargeEvents))
                 ClearValuesFromErasedReadings(charge, start, end, otherPeriods);
 
-            _db.SensorOwnershipPeriods.Remove(period);
-            await _db.SaveChangesAsync(ct);
-
             // The owner read the switches the device found through this period, so their readings from it lose that
-            // cover. Readings a switch owner or another sensor owner can still read stay.
+            // cover. Readings a switch owner or another sensor owner can still read stay. This runs before the period
+            // goes, so a failure here leaves the period for the next run to finish.
             var parentName = sensor?.ParentName;
             if (!string.IsNullOrEmpty(parentName))
             {
                 var foundSwitchIds = await _db.Switches
                     .Where(sw => _db.DiscoveredDevices.Any(dd => dd.DiscoveredBy == parentName && dd.Target == sw.Name))
+                    .OrderBy(sw => sw.Id)
                     .Select(sw => sw.Id)
                     .ToListAsync(ct);
+                // A claim locks its switch row before it adds its period, so inside a transaction it waits for this
+                // or is seen here. Rows are locked in id order so two runs never wait on each other.
+                if (foundSwitchIds.Count > 0 && _db.Database.IsRelational())
+                {
+                    var ids = foundSwitchIds.ToArray();
+                    await _db.Database.ExecuteSqlAsync(
+                        $"SELECT 1 FROM \"Switches\" WHERE \"Id\" = ANY({ids}) ORDER BY \"Id\" FOR NO KEY UPDATE", ct);
+                }
                 foreach (var switchId in foundSwitchIds)
-                    await AnonymizeSwitchWindowAsync(switchId, start, end, ct);
+                    await AnonymizeSwitchWindowAsync(switchId, start, end, period.Id, ct);
             }
+
+            _db.SensorOwnershipPeriods.Remove(period);
+            await _db.SaveChangesAsync(ct);
 
             _logger.LogInformation("Anonymized sensor period {PeriodId} (sensor {SensorId}): moved {Moved} readings", periodId, sensorId, moved);
             return moved;
@@ -173,7 +183,14 @@ namespace garge_api.Services
             return moved;
         }
 
-        public async Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, CancellationToken ct = default)
+        public Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, CancellationToken ct = default) =>
+            AnonymizeSwitchWindowAsync(switchId, start, end, endingSensorPeriodId: null, ct);
+
+        /// <summary>
+        /// As the public overload, except that the sensor period being anonymized, which still exists until the
+        /// switches are done, does not keep readings.
+        /// </summary>
+        private async Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, int? endingSensorPeriodId, CancellationToken ct)
         {
             var switchEntity = await _db.Switches.FirstOrDefaultAsync(s => s.Id == switchId, ct);
             if (switchEntity == null) return 0;
@@ -183,7 +200,7 @@ namespace garge_api.Services
                 .Where(sd => sd.SwitchId == switchId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SwitchOwnershipPeriods.Any(q => q.SwitchId == switchId && !q.FromShare
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt))
-                    && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare
+                    && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare && q.Id != endingSensorPeriodId
                         && _db.Sensors.Any(s => s.Id == q.SensorId && foundBy.Contains(s.ParentName))
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
             var moved = await MoveReadingsAsync(readings, switchEntity.Type, ct);

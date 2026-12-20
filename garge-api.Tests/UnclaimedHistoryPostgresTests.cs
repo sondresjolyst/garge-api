@@ -365,14 +365,7 @@ public class UnclaimedHistoryPostgresTests
 
         await using var job = ContextWith(db);
         var run = RunJobAsync(job);
-        await using (var watch = await OpenUnpooledAsync(db))
-        {
-            await using var waiting = new NpgsqlCommand(
-                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database()", watch);
-            var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (!run.IsCompleted && (long)(await waiting.ExecuteScalarAsync(Ct))! == 0 && DateTime.UtcNow < deadline)
-                await Task.Delay(50, Ct);
-        }
+        await WaitUntilBlockedAsync(db, run);
         await claimTransaction.CommitAsync(Ct);
 
         Assert.Equal(0, await run);
@@ -501,6 +494,94 @@ public class UnclaimedHistoryPostgresTests
         {
             if (eventData.Context!.ChangeTracker.Entries<AnonymizedReading>().Any(e => e.State == EntityState.Added) && ++_chunkSaves == 2)
                 throw new DbUpdateException("Simulated database failure");
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    // Gateway owner u1 gave up sensor 1 long ago. Socket 10 was found by that device and has no other owner.
+    private static async Task<int> SeedGatewayWithSocketAsync(ApplicationDbContext db, bool socketClaimed = true)
+    {
+        SeedSensor(db, "u1");
+        var period = Period("u1", SensorOwnershipPeriod.FirstOwnerStart, LongAgo);
+        db.SensorOwnershipPeriods.Add(period);
+        db.Switches.Add(new Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch", HasBeenClaimed = socketClaimed });
+        db.DiscoveredDevices.Add(new DiscoveredDevice { DiscoveredBy = "gw", Target = "sock", Type = "socket", Timestamp = Day0 });
+        db.SwitchData.Add(new SwitchData { SwitchId = 10, Value = "on", Timestamp = Day0.AddDays(1) });
+        await db.SaveChangesAsync(Ct);
+        return period.Id;
+    }
+
+    [Fact]
+    public Task SocketWindowFailing_KeepsTheSensorPeriod_AndTheRerunFinishes() => RunAsync(async db =>
+    {
+        var periodId = await SeedGatewayWithSocketAsync(db);
+
+        // Outside a transaction, as the purge calls it.
+        await using (var failing = ContextWith(db, new FailSocketSave()))
+            await Assert.ThrowsAsync<DbUpdateException>(() =>
+                new AnonymizationService(failing, NullLogger<AnonymizationService>.Instance).AnonymizeSensorPeriodAsync(periodId, Ct));
+
+        Assert.True(await db.SensorOwnershipPeriods.AnyAsync(p => p.Id == periodId, Ct));
+        Assert.Single(await db.SwitchData.ToListAsync(Ct));
+
+        Assert.Equal(1, await RunJobAsync(db));
+
+        Assert.Empty(await db.SwitchData.ToListAsync(Ct));
+        Assert.Empty(await db.SensorData.ToListAsync(Ct));
+        Assert.Empty(await db.SensorOwnershipPeriods.ToListAsync(Ct));
+    });
+
+    [Fact]
+    public Task FirstSocketClaimInProgress_TheJobWaitsAndKeepsTheSocketReadings() => RunAsync(async db =>
+    {
+        await SeedGatewayWithSocketAsync(db, socketClaimed: false);
+        AddUser(db, "socket-buyer");
+        await db.SaveChangesAsync(Ct);
+
+        // The first claim of the socket sees its history. It has locked the socket but not committed yet.
+        await using var claim = ContextWith(db);
+        await using var claimTransaction = await claim.Database.BeginTransactionAsync(Ct);
+        var first = await FirstClaim.MarkSwitchAsync(claim, await claim.Switches.SingleAsync(Ct), Ct);
+        claim.SwitchOwnershipPeriods.Add(new SwitchOwnershipPeriod
+        {
+            UserId = "socket-buyer", SwitchId = 10, StartedAt = first ? SwitchOwnershipPeriod.FirstOwnerStart : DateTime.UtcNow,
+        });
+        await claim.SaveChangesAsync(Ct);
+
+        await using var job = ContextWith(db);
+        var run = RunJobAsync(job);
+        await WaitUntilBlockedAsync(db, run);
+        await claimTransaction.CommitAsync(Ct);
+
+        Assert.Equal(1, await run);
+        Assert.Empty(await db.SensorData.ToListAsync(Ct));
+        Assert.Single(await db.SwitchData.ToListAsync(Ct));
+    });
+
+    // Waits until a statement of this database waits on a lock, or the run ends, or ten seconds pass.
+    private static async Task WaitUntilBlockedAsync(ApplicationDbContext db, Task run)
+    {
+        await using var watch = await OpenUnpooledAsync(db);
+        await using var waiting = new NpgsqlCommand(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database()", watch);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!run.IsCompleted && (long)(await waiting.ExecuteScalarAsync(Ct))! == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(50, Ct);
+    }
+
+    // Fails the first save that deletes socket readings, the way a dropped connection would.
+    private sealed class FailSocketSave : SaveChangesInterceptor
+    {
+        private bool _failed;
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (!_failed && eventData.Context!.ChangeTracker.Entries<SwitchData>().Any(e => e.State == EntityState.Deleted))
+            {
+                _failed = true;
+                throw new DbUpdateException("Simulated database failure");
+            }
             return base.SavingChangesAsync(eventData, result, cancellationToken);
         }
     }
