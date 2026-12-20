@@ -343,4 +343,57 @@ public class SensorSharingTests : ControllerTestBase
         using var check = CreateDbContext(dbName);
         Assert.False(check.UserSensorSecurities.Single(r => r.UserId == "viewer" && r.SensorId == 9).Enabled);
     }
+
+    private SensorController HungUp(SensorController controller)
+    {
+        controller.ControllerContext.HttpContext.RequestAborted = new CancellationToken(canceled: true);
+        return controller;
+    }
+
+    [Fact]
+    public async Task ShareSensor_ClientHangsUp_StillReconciles()
+    {
+        using var db = CreateDbContext();
+        await SeedViewerRuleOnOwnersSocketAsync(db);
+        var security = new Mock<ISecurityModeService>();
+
+        await HungUp(CreateController(db, "owner", security: security.Object)).ShareSensor(1, Share("viewer@x", SharePermission.Read));
+
+        security.Verify(s => s.ReconcileSensorAsync(9, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task UnclaimSensor_ClientHangsUp_StillReconciles()
+    {
+        using var db = CreateDbContext();
+        await SeedViewerRuleOnOwnersSocketAsync(db);
+        var security = new Mock<ISecurityModeService>();
+
+        await HungUp(CreateController(db, "owner", security: security.Object)).UnclaimSensor(1);
+
+        security.Verify(s => s.ReconcileSensorAsync(9, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task RevokeShare_ClientHangsUp_StillTurnsOffGargeSecurityThatReliedOnTheShare()
+    {
+        var dbName = Guid.NewGuid().ToString();
+        using var db = CreateDbContext(dbName);
+        await SeedViewerRuleOnOwnersSocketAsync(db);
+        db.UserProfiles.Add(new UserProfile { Id = "viewer", User = db.Users.Single(u => u.Id == "viewer"), PushNotificationsEnabled = true, EmailNotificationsEnabled = true });
+        GrantRoles(db, "viewer", garge_api.Constants.RoleNames.GargeSecurity);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var (armed, _, _) = SecurityTestData.BuildService(db);
+        Assert.Equal(SecuritySetResult.Ok, await armed.SetAsync("viewer", 9, true, TestContext.Current.CancellationToken));
+        var scopes = new ServiceCollection()
+            .AddScoped(_ => CreateDbContext(dbName))
+            .AddScoped<ISecurityModeService>(sp => SecurityTestData.BuildService(sp.GetRequiredService<ApplicationDbContext>()).Service)
+            .BuildServiceProvider()
+            .GetRequiredService<IServiceScopeFactory>();
+
+        await HungUp(CreateController(db, "owner", scopes: scopes)).RevokeShare(1, "viewer");
+
+        using var check = CreateDbContext(dbName);
+        Assert.False(check.UserSensorSecurities.Single(r => r.UserId == "viewer" && r.SensorId == 9).Enabled);
+    }
 }

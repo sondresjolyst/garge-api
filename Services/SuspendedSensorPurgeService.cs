@@ -108,6 +108,14 @@ namespace garge_api.Services
                 db.SensorActivities.RemoveRange(db.SensorActivities.Where(a => a.UserId == item.UserId && a.SensorId == item.SensorId));
                 db.SensorPhotos.RemoveRange(db.SensorPhotos.Where(p => p.UserId == item.UserId && p.SensorId == item.SensorId));
                 db.SensorOfflineNotifications.RemoveRange(db.SensorOfflineNotifications.Where(n => n.UserId == item.UserId && n.SensorId == item.SensorId));
+
+                // As in an owner's unclaim, the people it is shared with lose it too, with their personal rows.
+                var viewerIds = await db.UserSensors
+                    .Where(us => us.SensorId == item.SensorId && !us.IsOwner)
+                    .Select(us => us.UserId)
+                    .ToListAsync(ct);
+                foreach (var viewerId in viewerIds)
+                    await RemoveViewerAsync(db, item.SensorId, viewerId, ct);
                 await db.SaveChangesAsync(ct);
 
                 ownership.InvalidateSensor(item.SensorId);
@@ -117,6 +125,23 @@ namespace garge_api.Services
             }
 
             return purged;
+        }
+
+        /// <summary>Removes a share and the recipient's personal rows for the sensor, and ends their open periods.</summary>
+        private static async Task RemoveViewerAsync(ApplicationDbContext db, int sensorId, string userId, CancellationToken ct)
+        {
+            db.UserSensors.RemoveRange(db.UserSensors.Where(us => us.UserId == userId && us.SensorId == sensorId));
+            var openPeriods = await db.SensorOwnershipPeriods
+                .Where(p => p.UserId == userId && p.SensorId == sensorId && p.EndedAt == null)
+                .ToListAsync(ct);
+            foreach (var period in openPeriods)
+                period.EndedAt = DateTime.UtcNow;
+            db.UserSensorCustomNames.RemoveRange(db.UserSensorCustomNames.Where(x => x.UserId == userId && x.SensorId == sensorId));
+            db.UserSensorVoltageThresholds.RemoveRange(db.UserSensorVoltageThresholds.Where(x => x.UserId == userId && x.SensorId == sensorId));
+            db.UserSensorSecurities.RemoveRange(db.UserSensorSecurities.Where(x => x.UserId == userId && x.SensorId == sensorId));
+            db.SensorActivities.RemoveRange(db.SensorActivities.Where(a => a.UserId == userId && a.SensorId == sensorId));
+            db.SensorPhotos.RemoveRange(db.SensorPhotos.Where(p => p.UserId == userId && p.SensorId == sensorId));
+            db.SensorOfflineNotifications.RemoveRange(db.SensorOfflineNotifications.Where(n => n.UserId == userId && n.SensorId == sensorId));
         }
     }
 }

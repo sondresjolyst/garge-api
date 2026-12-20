@@ -172,9 +172,10 @@ namespace garge_api.Controllers
                 .Select(us => us.SwitchId)
                 .ToListAsync();
 
-            // Sensor-derived access: sensors the user owns → ParentName → DiscoveredDevices → switch name
+            // Sensor-derived access: sensors the user owns → ParentName → DiscoveredDevices → switch name.
+            // A share of a sensor gives no access to its sockets, as in the switch endpoints.
             var accessibleParentNames = await _context.UserSensors
-                .Where(us => us.UserId == id)
+                .Where(us => us.UserId == id && us.IsOwner)
                 .Join(_context.Sensors, us => us.SensorId, s => s.Id, (us, s) => s.ParentName)
                 .ToListAsync();
 

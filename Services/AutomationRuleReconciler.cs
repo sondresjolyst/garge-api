@@ -51,7 +51,7 @@ namespace garge_api.Services
                     }
                     catch (OperationCanceledException ex)
                     {
-                        logger.LogDebug(ex, "Garge Security reconcile cancelled for sensor {SensorId}", sensorId);
+                        logger.LogWarning(ex, "Garge Security reconcile cancelled for sensor {SensorId}", sensorId);
                     }
                     catch (Exception ex)
                     {
@@ -61,7 +61,7 @@ namespace garge_api.Services
             }
             catch (OperationCanceledException ex)
             {
-                logger.LogDebug(ex, "Garge Security reconcile after an access change was cancelled");
+                logger.LogWarning(ex, "Garge Security reconcile after an access change was cancelled");
             }
             catch (Exception ex)
             {

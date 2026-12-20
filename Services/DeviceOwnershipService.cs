@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using garge_api.Helpers;
 using garge_api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -37,6 +38,11 @@ namespace garge_api.Services
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly IMemoryCache _cache;
 
+        // Bumped by InvalidateSensor, so a live-reader list loaded before an invalidate is never cached after it.
+        // The lock makes the check and the store one step against an invalidate.
+        private readonly ConcurrentDictionary<int, long> _sensorGenerations = new();
+        private readonly object _liveReadersLock = new();
+
         public DeviceOwnershipService(IServiceScopeFactory scopeFactory, IMemoryCache cache)
         {
             _scopeFactory = scopeFactory;
@@ -61,12 +67,21 @@ namespace garge_api.Services
                 return await LoadSensorUsersAsync(sensorId, sensorOn: false, ct);
             })!;
 
-        public Task<IReadOnlyCollection<string>> ListSensorLiveReadersAsync(int sensorId, CancellationToken ct = default) =>
-            _cache.GetOrCreateAsync(SensorLiveReadersKey(sensorId), async entry =>
+        public async Task<IReadOnlyCollection<string>> ListSensorLiveReadersAsync(int sensorId, CancellationToken ct = default)
+        {
+            var key = SensorLiveReadersKey(sensorId);
+            if (_cache.TryGetValue(key, out IReadOnlyCollection<string>? cached) && cached != null)
+                return cached;
+
+            var generation = _sensorGenerations.GetValueOrDefault(sensorId);
+            var readers = await LoadSensorUsersAsync(sensorId, sensorOn: true, ct);
+            lock (_liveReadersLock)
             {
-                entry.AbsoluteExpirationRelativeToNow = OwnershipCacheTtl;
-                return await LoadSensorUsersAsync(sensorId, sensorOn: true, ct);
-            })!;
+                if (_sensorGenerations.GetValueOrDefault(sensorId) == generation)
+                    _cache.Set(key, readers, OwnershipCacheTtl);
+            }
+            return readers;
+        }
 
         public async Task<bool> CanUserAccessSwitchAsync(string userId, int switchId, CancellationToken ct = default)
         {
@@ -84,7 +99,11 @@ namespace garge_api.Services
         public void InvalidateSensor(int sensorId)
         {
             _cache.Remove(SensorOwnersKey(sensorId));
-            _cache.Remove(SensorLiveReadersKey(sensorId));
+            lock (_liveReadersLock)
+            {
+                _sensorGenerations.AddOrUpdate(sensorId, 1, (_, generation) => generation + 1);
+                _cache.Remove(SensorLiveReadersKey(sensorId));
+            }
         }
 
         private async Task<IReadOnlyCollection<string>> LoadSwitchOwnersAsync(int switchId, CancellationToken ct)

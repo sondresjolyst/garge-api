@@ -98,13 +98,17 @@ public class SensorSuspensionTests : ControllerTestBase
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         var rules = new Mock<IAutomationRuleReconciler>();
+        var controller = CreateController(db, "u", rules: rules.Object);
+        // The client hangs up. The suspend is saved, so the reconcile must still run.
+        controller.ControllerContext.HttpContext.RequestAborted = new CancellationToken(canceled: true);
 
-        var result = await CreateController(db, "u", rules: rules.Object).SuspendSensor(1);
+        var result = await controller.SuspendSensor(1);
 
         Assert.IsType<OkObjectResult>(result);
         Assert.NotNull(db.UserSensors.Single().SuspendedAt);
         // Its rules and Garge Security stop while it is off.
-        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })), It.IsAny<CancellationToken>()), Times.Once);
+        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })),
+            It.Is<CancellationToken>(t => !t.IsCancellationRequested)), Times.Once);
     }
 
     [Fact]
@@ -125,12 +129,15 @@ public class SensorSuspensionTests : ControllerTestBase
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         var rules = new Mock<IAutomationRuleReconciler>();
+        var controller = CreateController(db, "u", rules: rules.Object);
+        controller.ControllerContext.HttpContext.RequestAborted = new CancellationToken(canceled: true);
 
-        var result = await CreateController(db, "u", rules: rules.Object).ActivateSensor(1);
+        var result = await controller.ActivateSensor(1);
 
         Assert.IsType<OkObjectResult>(result);
         Assert.Null(db.UserSensors.Single().SuspendedAt);
-        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })), It.IsAny<CancellationToken>()), Times.Once);
+        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })),
+            It.Is<CancellationToken>(t => !t.IsCancellationRequested)), Times.Once);
     }
 
     [Fact]

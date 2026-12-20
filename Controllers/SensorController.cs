@@ -681,7 +681,8 @@ namespace garge_api.Controllers
             }
 
             await _security.RecomputeDeviceAsync(sensor.ParentName);
-            await _rules.ReconcileRulesTouchingAsync([sensor.Id], HttpContext.RequestAborted);
+            // The change is saved, so a client that hangs up must not skip the reconcile.
+            await _rules.ReconcileRulesTouchingAsync([sensor.Id], CancellationToken.None);
 
             _logger.LogInformation("Sensor unclaimed by user {@LogData}", new { CallerUserId = User.GetUserId(), id, CascadedViewers = callerWasOwner });
             return Ok(new { message = "Sensor removed from your account." });
@@ -834,7 +835,8 @@ namespace garge_api.Controllers
 
             await _context.SaveChangesAsync();
             _ownership.InvalidateSensor(id);
-            await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
+            // The change is saved, so a client that hangs up must not skip the reconcile.
+            await _rules.ReconcileRulesTouchingAsync([id], CancellationToken.None);
             await _hub.Clients.Group(DeviceHub.UserGroup(target.Id))
                 .SendAsync("device-created", new { kind = "sensor", id });
 
@@ -861,7 +863,8 @@ namespace garge_api.Controllers
             await _context.SaveChangesAsync();
             _ownership.InvalidateSensor(id);
 
-            await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
+            // The change is saved, so a client that hangs up must not skip the reconcile.
+            await _rules.ReconcileRulesTouchingAsync([id], CancellationToken.None);
 
             _logger.LogInformation("Sensor share revoked {@LogData}", new { id, OwnerUserId = User.GetUserId(), shareUserId });
             return Ok(new { message = "Share revoked." });
@@ -906,8 +909,8 @@ namespace garge_api.Controllers
                 await _context.SaveChangesAsync();
                 _ownership.InvalidateSensor(id);
                 _logger.LogInformation("Sensor suspended by user {@LogData}", new { CallerUserId = User.GetUserId(), id });
-                // Rules stop running while the sensor is off.
-                await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
+                // Rules stop running while the sensor is off, also when the client hangs up after the save.
+                await _rules.ReconcileRulesTouchingAsync([id], CancellationToken.None);
             }
             return Ok(new { message = "Sensor turned off.", suspended = true });
         }
@@ -937,7 +940,7 @@ namespace garge_api.Controllers
                 await _context.SaveChangesAsync();
                 _ownership.InvalidateSensor(id);
                 _logger.LogInformation("Sensor activated by user {@LogData}", new { CallerUserId = User.GetUserId(), id });
-                await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
+                await _rules.ReconcileRulesTouchingAsync([id], CancellationToken.None);
             }
             return Ok(new { message = "Sensor turned on.", suspended = false });
         }

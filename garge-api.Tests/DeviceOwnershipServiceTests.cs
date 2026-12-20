@@ -278,6 +278,34 @@ public class DeviceOwnershipServiceTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task ListSensorLiveReaders_LoadThatFinishesAfterAnInvalidate_IsNotCached()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var db = await SeedSharedSensorAsync(ownerOff: false);
+        DeviceOwnershipService? svc = null;
+        var invalidated = false;
+        var sp = new Mock<IServiceProvider>();
+        sp.Setup(x => x.GetService(typeof(ApplicationDbContext))).Returns(db);
+        var scope = new Mock<IServiceScope>();
+        scope.Setup(s => s.ServiceProvider).Returns(sp.Object);
+        var factory = new Mock<IServiceScopeFactory>();
+        // The owner turns the sensor off while the first load runs.
+        factory.Setup(f => f.CreateScope()).Callback(() =>
+        {
+            if (invalidated) return;
+            invalidated = true;
+            svc!.InvalidateSensor(10);
+        }).Returns(scope.Object);
+        svc = new DeviceOwnershipService(factory.Object, BuildCache());
+
+        Assert.Equal(new[] { "o", "viewer" }, (await svc.ListSensorLiveReadersAsync(10, ct)).OrderBy(x => x));
+        db.UserSensors.Single(us => us.UserId == "o").SuspendedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(ct);
+
+        Assert.Empty(await svc.ListSensorLiveReadersAsync(10, ct));
+    }
+
+    [Fact]
     public async Task ListSensorLiveReaders_AfterTheOwnerTurnsItOnAndTheSensorIsInvalidated_IncludesTheShareeAgain()
     {
         var db = await SeedSharedSensorAsync(ownerOff: true);

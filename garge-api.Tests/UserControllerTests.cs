@@ -435,4 +435,33 @@ public class UserControllerTests : ControllerTestBase
         Assert.Equal((1, 1, 1), sensors[2]);
         Assert.Equal((1, 1, 1), sensors[3]);
     }
+
+    [Fact]
+    public async Task ExportData_SocketFoundByASharedSensor_IsLeftOut_SocketOfAnOwnedSensorStays()
+    {
+        // The caller reads sensor 1 through a share, and its device found socket 10. The caller owns sensor 2,
+        // whose device found socket 20. The switch endpoints give a share no access to sockets.
+        using var db = CreateDbContext();
+        var start = new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
+        db.UserProfiles.Add(new UserProfile { Id = "user-1", User = MakeDbUser() });
+        foreach (var (sensorId, socketId, isOwner) in new[] { (1, 10, false), (2, 20, true) })
+        {
+            db.Sensors.Add(new garge_api.Models.Sensor.Sensor { Id = sensorId, Name = $"v{sensorId}", Type = "voltage", Role = "sensor", RegistrationCode = $"rc{sensorId}", DefaultName = "Battery", ParentName = $"gw{sensorId}" });
+            db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "user-1", SensorId = sensorId, IsOwner = isOwner, Permission = SharePermission.Edit });
+            db.SensorOwnershipPeriods.Add(new garge_api.Models.Sensor.SensorOwnershipPeriod { UserId = "user-1", SensorId = sensorId, StartedAt = start });
+            db.Switches.Add(new garge_api.Models.Switch.Switch { Id = socketId, Name = $"sock{socketId}", Type = "socket", Role = "switch" });
+            db.DiscoveredDevices.Add(new garge_api.Models.Mqtt.DiscoveredDevice { DiscoveredBy = $"gw{sensorId}", Target = $"sock{socketId}", Type = "socket", Timestamp = start });
+            db.SwitchData.Add(new garge_api.Models.Switch.SwitchData { SwitchId = socketId, Value = "on", Timestamp = start.AddHours(1) });
+        }
+        db.UserSensors.Add(new garge_api.Models.Sensor.UserSensor { UserId = "owner", SensorId = 1, IsOwner = true });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        MockUserManager.Setup(m => m.FindByIdAsync("user-1")).ReturnsAsync(MakeDbUser());
+
+        var result = Assert.IsType<OkObjectResult>(await CreateUserController(db).ExportData("user-1"));
+        var json = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+        var switches = json.RootElement.GetProperty("Switches").EnumerateArray()
+            .Select(sw => (Id: sw.GetProperty("Id").GetInt32(), History: sw.GetProperty("History").GetArrayLength()));
+
+        Assert.Equal(new[] { (20, 1) }, switches);
+    }
 }

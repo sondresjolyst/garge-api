@@ -190,4 +190,25 @@ public class SuspendedSensorPurgeServiceTests : ControllerTestBase
 
         rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })), It.IsAny<CancellationToken>()), Times.Once);
     }
+
+    [Fact]
+    public async Task PurgeExpired_RemovesTheSharesOfThePurgedSensor_KeepsAnotherOwner()
+    {
+        var db = CreateDbContext();
+        AddUser(db, "u1", optedOut: true);
+        db.Sensors.Add(MakeSensor(1));
+        db.UserSensors.AddRange(
+            new UserSensor { UserId = "u1", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow.AddDays(-200) },
+            new UserSensor { UserId = "co-owner", SensorId = 1, IsOwner = true },
+            new UserSensor { UserId = "viewer", SensorId = 1, IsOwner = false, Permission = SharePermission.Read });
+        db.UserSensorCustomNames.Add(new UserSensorCustomName { UserId = "viewer", SensorId = 1, CustomName = "Boat" });
+        db.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod { UserId = "viewer", SensorId = 1, StartedAt = DateTime.UtcNow.AddDays(-300) });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        await SuspendedSensorPurgeService.PurgeExpiredAsync(db, Anonymizer(db), Ownership(), Capacity(db), Rules(), SixMonths, TestContext.Current.CancellationToken);
+
+        Assert.Equal(new[] { "co-owner" }, db.UserSensors.Select(us => us.UserId));
+        Assert.Empty(db.UserSensorCustomNames);
+        Assert.NotNull(db.SensorOwnershipPeriods.Single(p => p.UserId == "viewer").EndedAt);
+    }
 }
