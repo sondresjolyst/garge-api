@@ -168,10 +168,11 @@ namespace garge_api.Controllers
         /// <summary>
         /// Clears the agreement stop waiting on a subscription, once its agreement is stopped in the Vipps portal. A
         /// subscription with an agreement id is cleared only when Vipps says the agreement is stopped or expired. One
-        /// without an agreement id needs the admin to confirm that no agreement of it is active or pending in Vipps.
+        /// without an agreement id needs <see cref="ClearAgreementStopDto.ConfirmNoAgreementInVipps"/>, the admin's
+        /// confirmation that the Vipps portal shows no agreement for this subscription.
         /// </summary>
         /// <param name="id">The ID of the subscription.</param>
-        /// <param name="dto">The confirmation for a subscription without an agreement id.</param>
+        /// <param name="dto">The admin's confirmation, needed for a subscription without an agreement id.</param>
         /// <param name="vipps">The Vipps service, to read the agreement.</param>
         /// <returns>No content.</returns>
         [HttpPost("/api/admin/subscriptions/{id:int}/agreement-stop/clear")]
@@ -208,19 +209,21 @@ namespace garge_api.Controllers
                             : $"The agreement is {status} in Vipps. Stop it there first."
                     });
             }
-            else if (!dto.ConfirmNoAgreement)
+            else if (!dto.ConfirmNoAgreementInVipps)
             {
                 return BadRequest(new
                 {
                     code = "confirmationRequired",
-                    message = "The subscription has no agreement id. Confirm that no agreement of it is active or pending in the Vipps portal."
+                    message = "The subscription has no agreement id. Confirm that the Vipps portal shows no agreement for it."
                 });
             }
 
             subscription.AgreementStopRequestedAt = null;
             subscription.AgreementStopAlertedAt = null;
-            // A subscription whose agreement has ended, or never existed, cannot be activated, so it does not stay pending.
-            if (subscription.Status == SubscriptionStatus.Pending) subscription.Status = SubscriptionStatus.Stopped;
+            // The subscription follows its agreement. One that never had an agreement cannot be activated, so it does
+            // not stay pending.
+            if (status == "EXPIRED") subscription.Status = SubscriptionStatus.Expired;
+            else if (status == "STOPPED" || subscription.Status == SubscriptionStatus.Pending) subscription.Status = SubscriptionStatus.Stopped;
             subscription.UpdatedAt = DateTime.UtcNow;
             await _context.SaveChangesAsync();
 

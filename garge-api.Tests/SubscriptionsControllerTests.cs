@@ -2089,6 +2089,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
     [Theory]
     [InlineData(1, true)]
     [InlineData(3, false)]
+    [InlineData(5, false)]
     public async Task Initiate_ASaveOfTheAgreementIdThatFails_IsTriedAgain_ThenTheAgreementIsStopped(int failures, bool saved)
     {
         var name = Guid.NewGuid().ToString();
@@ -2113,11 +2114,21 @@ public class SubscriptionsControllerTests : ControllerTestBase
         }
         else
         {
-            // The row keeps the mark it was made with, so the charge scheduler reports the agreement.
             Assert.Equal(502, Assert.IsType<ObjectResult>(result).StatusCode);
-            Assert.Equal(string.Empty, sub.VippsAgreementId);
-            Assert.NotNull(sub.AgreementStopRequestedAt);
             vipps.Verify(v => v.CancelAgreementAsync("agr_new", It.IsAny<string>(), It.IsAny<bool?>()), Times.Once);
+            if (failures == 3)
+            {
+                // The write as stopped goes through on its second try, so the row no longer holds the user.
+                Assert.Equal("agr_new", sub.VippsAgreementId);
+                Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+                Assert.Null(sub.AgreementStopRequestedAt);
+            }
+            else
+            {
+                // The row keeps the mark it was made with, so the charge scheduler reports the agreement.
+                Assert.Equal(string.Empty, sub.VippsAgreementId);
+                Assert.NotNull(sub.AgreementStopRequestedAt);
+            }
         }
     }
 
@@ -2213,5 +2224,30 @@ public class SubscriptionsControllerTests : ControllerTestBase
         {
             await db.Database.EnsureDeletedAsync(ct);
         }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task Webhook_WithoutAnAgreementId_IsRejected_AndMatchesNoSubscriptionWaitingForItsId(string? agreementId)
+    {
+        using var db = CreateDbContext();
+        var waiting = new Subscription
+        {
+            UserId = "user-1", ProductId = 1, VippsAgreementId = string.Empty, Status = SubscriptionStatus.Pending, AgreementStopRequestedAt = DateTime.UtcNow
+        };
+        db.Subscriptions.Add(waiting);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var ctrl = CreateWebhook(db, settings: new AppSettings { Id = 1, VippsSubscriptionWebhookSecret = "secret" });
+        SetupValidWebhookRequest(ctrl, JsonSerializer.Serialize(new
+        {
+            agreementId, msn = "msn-prod", eventId = "evt-noid", eventType = "recurring.agreement-activated.v1", occurred = DateTime.UtcNow
+        }));
+        await ctrl.Webhook();
+
+        var after = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Pending, after.Status);
+        Assert.Null(after.StartDate);
     }
 }

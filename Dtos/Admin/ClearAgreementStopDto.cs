@@ -4,9 +4,9 @@ namespace garge_api.Dtos.Admin
     public class ClearAgreementStopDto
     {
         /// <summary>
-        /// For a subscription without an agreement id: the admin has checked the Vipps portal and no agreement of it
-        /// is active or pending there. Required in that case, ignored otherwise.
+        /// The admin's confirmation that the Vipps portal shows no agreement for this subscription. Needed for a
+        /// subscription without an agreement id, ignored for one with an id, which Vipps itself must show as ended.
         /// </summary>
-        public bool ConfirmNoAgreement { get; set; }
+        public bool ConfirmNoAgreementInVipps { get; set; }
     }
 }

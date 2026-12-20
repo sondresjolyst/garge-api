@@ -59,16 +59,17 @@ namespace garge_api.Services
                     _logger.LogWarning("ChargeScheduler: stopped subscription {SubId}, its account is deleted", sub.Id);
 
                 var stops = await SubscriptionAgreementStops.PendingAsync(db, stoppingToken);
-                foreach (var sub in stops.Where(s => !_vippsOpts.IsConfigured(s.IsTest)))
+                // A new subscription has no agreement id until Vipps answers its create call, so its alert waits a little.
+                var createAnsweredBefore = DateTime.UtcNow - SubscriptionAgreementStops.CreateAnswerGrace;
+                foreach (var sub in stops.Where(s => !_vippsOpts.IsConfigured(s.IsTest)
+                                                     && !(string.IsNullOrEmpty(s.VippsAgreementId) && s.CreatedAt >= createAnsweredBefore)))
                     await AlertStopOnceAsync(notifier, db, sub,
                         $"Subscription #{sub.Id} is stopped, but its Vipps agreement is in the {(sub.IsTest ? "test" : "production")} environment, which has no credentials here. Stop it in the Vipps portal.",
                         stoppingToken);
-                // A new subscription has no agreement id until Vipps answers its create call, so the alert waits a little.
-                var createAnsweredBefore = DateTime.UtcNow - SubscriptionAgreementStops.CreateAnswerGrace;
                 foreach (var sub in stops.Where(s => string.IsNullOrEmpty(s.VippsAgreementId) && s.CreatedAt < createAnsweredBefore
                                                      && _vippsOpts.IsConfigured(s.IsTest)))
                     await AlertStopOnceAsync(notifier, db, sub,
-                        $"Subscription #{sub.Id} is stopped, but it has no Vipps agreement id, and Vipps may have created its agreement. Look in the Vipps portal for an agreement created around {LocalTime.Format(sub.CreatedAt, "yyyy-MM-dd HH:mm")} and stop it.",
+                        $"Subscription #{sub.Id} is stopped, but it has no Vipps agreement id, and Vipps may have created its agreement. Look in the Vipps portal for an agreement created around {LocalTime.Format(sub.CreatedAt, "yyyy-MM-dd HH:mm")} and stop it. If Vipps answered, the API log names the agreement and says whether it is already stopped.",
                         stoppingToken);
                 await SubscriptionAgreementStops.StopAsync(db, vipps, _vippsOpts, stops, _logger, stoppingToken);
                 var failingSince = DateTime.UtcNow - SubscriptionAgreementStops.StopFailingAlertAfter;
@@ -140,6 +141,10 @@ namespace garge_api.Services
                             _logger.LogWarning(ex, "ChargeScheduler: stopped subscription {SubId}, its Vipps agreement is {Status}", sub.Id, ended);
                             await AlertAdminsAsync(notifier, db, sub, "agreement-ended", key, amountInOre, dueDate,
                                 $"Its agreement is {ended} at Vipps, so the subscription is stopped.", stoppingToken);
+                        }
+                        else if (UnknownForLong(ended, dueDate))
+                        {
+                            await StopUnknownAsync(notifier, db, sub, key, dueDate, stoppingToken);
                         }
                         else
                         {
@@ -261,7 +266,7 @@ namespace garge_api.Services
         {
             if (dueDate.AddDays(ChargeRetryDays + 2) > DateTime.UtcNow) return;
             var ended = await SubscriptionAgreementStops.EndedStatusAsync(vipps, sub, _logger);
-            if (ended is not ("STOPPED" or "EXPIRED"))
+            if (ended is not ("STOPPED" or "EXPIRED" or "UNKNOWN"))
             {
                 await AlertOnceAsync(notifier, db, $"quiet-open:{key}", "A charge got no answer from Vipps",
                     $"Subscription #{sub.Id} ({sub.Product?.Name}) had a charge due {LocalTime.Format(dueDate, "yyyy-MM-dd")} that Vipps never reported as captured or failed, and Vipps does not report its agreement as ended. Check the charge in the Vipps portal.",
@@ -277,6 +282,23 @@ namespace garge_api.Services
                 $"garge-quiet-ended-{sub.Id}", sub.Id, ct);
         }
 
+        // An agreement Vipps keeps calling unknown is never charged. Once a charge due on that date would have been
+        // settled, the subscription stops here instead of being tried for good.
+        private static bool UnknownForLong(string? ended, DateTime dueDate) =>
+            ended == "UNKNOWN" && dueDate.AddDays(ChargeRetryDays + 2) < DateTime.UtcNow;
+
+        private async Task StopUnknownAsync(ISecurityNotifier notifier, ApplicationDbContext db, Subscription sub, string key,
+            DateTime dueDate, CancellationToken ct)
+        {
+            sub.Status = SubscriptionStatus.Stopped;
+            sub.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+            _logger.LogWarning("ChargeScheduler: stopped subscription {SubId}, Vipps has not known its agreement since its charge due {DueDate}", sub.Id, dueDate);
+            await AlertOnceAsync(notifier, db, $"agreement-unknown:{key}", "A subscription was stopped",
+                $"Subscription #{sub.Id} ({sub.Product?.Name}) is stopped, because Vipps has not known its agreement since its charge due {LocalTime.Format(dueDate, "yyyy-MM-dd")}. Check the agreement in the Vipps portal.",
+                $"garge-agreement-unknown-{sub.Id}", sub.Id, ct);
+        }
+
         // Active subscriptions whose last charge attempt failed, where the webhook could not cancel the agreement.
         private async Task StopUnpaidAsync(ApplicationDbContext db, IVippsService vipps, ISubscriptionEmailService email, CancellationToken stoppingToken)
         {
@@ -287,7 +309,8 @@ namespace garge_api.Services
             foreach (var sub in unpaid)
             {
                 if (!_vippsOpts.IsConfigured(sub.IsTest)) continue;
-                if (!await SubscriptionAgreementStops.StopOneAsync(vipps, sub, _logger)) continue;
+                if (!await SubscriptionAgreementStops.StopOneAsync(vipps, sub, _logger)
+                    && !UnknownForLong(await SubscriptionAgreementStops.EndedStatusAsync(vipps, sub, _logger), sub.NextChargeDate ?? sub.UpdatedAt)) continue;
                 sub.Status = SubscriptionStatus.Stopped;
                 sub.UpdatedAt = DateTime.UtcNow;
                 await db.SaveChangesAsync(stoppingToken);

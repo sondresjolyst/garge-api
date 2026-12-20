@@ -472,12 +472,14 @@ public class AdminControllerTests : ControllerTestBase
     }
 
     [Theory]
-    [InlineData("STOPPED")]
-    [InlineData("EXPIRED")]
-    public async Task ClearAgreementStop_WhenVippsSaysTheAgreementEnded_ClearsTheMark(string status)
+    [InlineData("STOPPED", SubscriptionStatus.Active, SubscriptionStatus.Stopped)]
+    [InlineData("EXPIRED", SubscriptionStatus.Pending, SubscriptionStatus.Expired)]
+    [InlineData("EXPIRED", SubscriptionStatus.Stopped, SubscriptionStatus.Expired)]
+    public async Task ClearAgreementStop_WhenVippsSaysTheAgreementEnded_ClearsTheMark_AndFollowsTheAgreement(string status,
+        SubscriptionStatus before, SubscriptionStatus after)
     {
         using var db = CreateDbContext();
-        var sub = await AddMarkedSubAsync(db, "agr_marked");
+        var sub = await AddMarkedSubAsync(db, "agr_marked", before);
 
         var result = await CreateAdminController(db).ClearAgreementStop(sub.Id, new ClearAgreementStopDto(), AgreementIs(status).Object);
 
@@ -485,6 +487,7 @@ public class AdminControllerTests : ControllerTestBase
         var cleared = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
         Assert.Null(cleared.AgreementStopRequestedAt);
         Assert.Null(cleared.AgreementStopAlertedAt);
+        Assert.Equal(after, cleared.Status);
     }
 
     [Theory]
@@ -497,7 +500,7 @@ public class AdminControllerTests : ControllerTestBase
         var sub = await AddMarkedSubAsync(db, "agr_marked");
         var vipps = AgreementIs(status, readFails ? new VippsApiException("not found", null, System.Net.HttpStatusCode.NotFound) : null);
 
-        var result = await CreateAdminController(db).ClearAgreementStop(sub.Id, new ClearAgreementStopDto { ConfirmNoAgreement = true }, vipps.Object);
+        var result = await CreateAdminController(db).ClearAgreementStop(sub.Id, new ClearAgreementStopDto { ConfirmNoAgreementInVipps = true }, vipps.Object);
 
         Assert.IsType<ConflictObjectResult>(result);
         Assert.NotNull((await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).AgreementStopRequestedAt);
@@ -512,7 +515,7 @@ public class AdminControllerTests : ControllerTestBase
         var sub = await AddMarkedSubAsync(db, "", SubscriptionStatus.Pending);
         var vipps = new Mock<IVippsService>();
 
-        var result = await CreateAdminController(db).ClearAgreementStop(sub.Id, new ClearAgreementStopDto { ConfirmNoAgreement = confirmed }, vipps.Object);
+        var result = await CreateAdminController(db).ClearAgreementStop(sub.Id, new ClearAgreementStopDto { ConfirmNoAgreementInVipps = confirmed }, vipps.Object);
 
         var after = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
         if (confirmed)

@@ -21,6 +21,13 @@ namespace garge_api.Services
             // A time without an offset counts as UTC. The database stores UTC.
             var occurred = payload.Occurred?.UtcDateTime;
 
+            // Subscriptions waiting for their agreement id have an empty one, which no event may match.
+            if (string.IsNullOrEmpty(payload.AgreementId))
+            {
+                logger.LogWarning("Webhook {EventId} rejected: no agreementId", eventId);
+                return VippsWebhookOutcome.Rejected;
+            }
+
             var subscription = await db.Subscriptions
                 .FirstOrDefaultAsync(s => s.VippsAgreementId == payload.AgreementId, cancellationToken);
             if (subscription == null)

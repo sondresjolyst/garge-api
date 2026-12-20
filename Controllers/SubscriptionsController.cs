@@ -305,21 +305,20 @@ namespace garge_api.Controllers
             if (!await SaveAgreementIdAsync(subscription))
             {
                 // The agreement exists in Vipps, but the database does not have its id. It is stopped now, and the
-                // row is saved as stopped if the database lets it. If not, the row keeps the mark it was created with.
+                // row is saved as stopped, so it does not hold the user as pending. If the database refuses that too,
+                // the row keeps the mark it was created with, and the charge scheduler reports it.
                 SubscriptionAgreementStops.MarkStopped(subscription, DateTime.UtcNow);
-                if (await SubscriptionAgreementStops.StopOneAsync(_vipps, subscription, _logger))
-                    subscription.AgreementStopRequestedAt = null;
-                try { await _context.SaveChangesAsync(); }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Subscription {SubscriptionId} could not be saved as stopped, its Vipps agreement is {AgreementId}",
-                        subscription.Id, vippsResponse.AgreementId);
-                }
-                return StatusCode(502, "Payment provider unavailable.");
+                var stopped = await SubscriptionAgreementStops.StopOneAsync(_vipps, subscription, _logger);
+                if (stopped) subscription.AgreementStopRequestedAt = null;
+                if (!await SaveAgreementIdAsync(subscription))
+                    _logger.LogError("Subscription {SubscriptionId} could not be saved as stopped. Its Vipps agreement {AgreementId} is {State}",
+                        subscription.Id, vippsResponse.AgreementId, stopped ? "already stopped" : "not stopped");
+                return StatusCode(502, "The subscription could not be completed.");
             }
 
             // An account deleted while Vipps created the agreement gets no agreement to accept. A stop that fails
-            // keeps the mark, and the charge scheduler tries again.
+            // keeps the mark, and the charge scheduler tries again. This runs after the agreement id is saved, so a
+            // deletion before that save is seen, and one after it finds the id to stop.
             if (await _context.Users.AnyAsync(u => u.Id == userId && u.IsDeleted))
             {
                 SubscriptionAgreementStops.MarkStopped(subscription, DateTime.UtcNow);
