@@ -391,9 +391,12 @@ namespace garge_api.Models
                 .HasForeignKey(s => s.ProductId)
                 .OnDelete(DeleteBehavior.Restrict);
 
+            // A subscription has no agreement id until Vipps answers its create call, and keeps none when that
+            // answer never came. Only the ids Vipps gave are unique.
             modelBuilder.Entity<Subscription.Subscription>()
                 .HasIndex(s => s.VippsAgreementId)
-                .IsUnique();
+                .IsUnique()
+                .HasFilter("\"VippsAgreementId\" <> ''");
 
             modelBuilder.Entity<Subscription.Subscription>()
                 .HasIndex(s => new { s.UserId, s.Status });

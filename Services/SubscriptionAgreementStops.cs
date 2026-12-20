@@ -9,17 +9,21 @@ namespace garge_api.Services
     /// <summary>Stops Vipps agreements, including those of subscriptions marked with <see cref="Subscription.AgreementStopRequestedAt"/>.</summary>
     public static class SubscriptionAgreementStops
     {
-        /// <summary>How long a mark keeps a deleted account from being purged when its agreement cannot be stopped.</summary>
-        public static readonly TimeSpan MarkHoldsPurge = TimeSpan.FromDays(30);
+        /// <summary>
+        /// How long a new subscription may wait for the answer to its create call before its missing agreement id is
+        /// reported. The call takes seconds.
+        /// </summary>
+        public static readonly TimeSpan CreateAnswerGrace = TimeSpan.FromMinutes(10);
 
         /// <summary>How long a stop may keep failing before the admins are told.</summary>
         public static readonly TimeSpan StopFailingAlertAfter = TimeSpan.FromDays(3);
 
         /// <summary>
-        /// Stops each marked agreement and clears the mark. When Vipps refuses the stop, the mark is cleared only if
-        /// the agreement is unknown, stopped or expired there. A pending agreement can still be accepted, so it
-        /// keeps the mark until it expires. Any other failure keeps the mark, and the charge scheduler tries
-        /// again with its next run. A subscription in an environment without credentials is left as it is.
+        /// Stops each marked agreement and clears the mark. When the stop fails, the mark is cleared only if Vipps
+        /// says the agreement is stopped or expired. A pending agreement can still be accepted, so it keeps the mark
+        /// until it expires. Any other failure keeps the mark, and the charge scheduler tries again with its next
+        /// run. A subscription in an environment without credentials is left as it is, and so is one without an
+        /// agreement id, whose agreement Vipps may have created without the id reaching us.
         /// </summary>
         public static async Task StopAsync(ApplicationDbContext db, IVippsService vipps, VippsSettings settings,
             IEnumerable<Subscription> subscriptions, ILogger logger, CancellationToken ct)
@@ -27,9 +31,9 @@ namespace garge_api.Services
             foreach (var sub in subscriptions)
             {
                 if (sub.AgreementStopRequestedAt == null || !settings.IsConfigured(sub.IsTest)) continue;
-                // An agreement that was never created has nothing to stop. Activating one marks it again.
-                if (!string.IsNullOrEmpty(sub.VippsAgreementId) && !await StopOneAsync(vipps, sub, logger)) continue;
+                if (string.IsNullOrEmpty(sub.VippsAgreementId) || !await StopOneAsync(vipps, sub, logger)) continue;
                 sub.AgreementStopRequestedAt = null;
+                sub.AgreementStopAlertedAt = null;
                 await db.SaveChangesAsync(ct);
             }
         }
@@ -46,16 +50,19 @@ namespace garge_api.Services
                 logger.LogInformation("Stopped the Vipps agreement of subscription {SubscriptionId}", sub.Id);
                 return true;
             }
-            catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound && ex is not VippsAccessTokenException)
+            catch (Exception ex) when (ex is not VippsAccessTokenException)
             {
-                // A 400 can also come from the request, so the agreement itself decides.
+                // Vipps answers 204 to a stop of an agreement that is already stopped, and 400 to one it cannot
+                // update, such as a pending one. When a stop fails, the agreement itself decides.
+                // An agreement Vipps does not know is not taken as ended here. The read may have gone to the wrong
+                // environment while the agreement is still active.
                 var ended = await EndedStatusAsync(vipps, sub, logger);
-                if (ended != null)
+                if (ended is "STOPPED" or "EXPIRED")
                 {
                     logger.LogInformation("The Vipps agreement of subscription {SubscriptionId} is {Status}", sub.Id, ended);
                     return true;
                 }
-                logger.LogWarning(ex, "Vipps refused to stop the agreement of subscription {SubscriptionId}, it is tried again", sub.Id);
+                logger.LogWarning(ex, "Stopping the Vipps agreement of subscription {SubscriptionId} failed, it is tried again", sub.Id);
                 return false;
             }
             catch (Exception ex)
@@ -66,9 +73,9 @@ namespace garge_api.Services
         }
 
         /// <summary>
-        /// STOPPED, EXPIRED or UNKNOWN when Vipps says the agreement has ended or does not exist, so it can never be
-        /// charged. Null when it is active or pending, or when it cannot be read, for example because the access
-        /// token fails.
+        /// STOPPED or EXPIRED when Vipps says the agreement has ended. UNKNOWN when Vipps does not know it, which no
+        /// caller takes as ended, since the call may have gone to the wrong environment. Null when it is active or
+        /// pending, or when it cannot be read, for example because the access token fails.
         /// </summary>
         public static async Task<string?> EndedStatusAsync(IVippsService vipps, Subscription sub, ILogger logger)
         {
@@ -87,6 +94,35 @@ namespace garge_api.Services
                 logger.LogError(ex, "Reading the Vipps agreement of subscription {SubscriptionId} failed", sub.Id);
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Stops a subscription here and marks its Vipps agreement to be stopped, which <see cref="StopAsync"/> then
+        /// does.
+        /// </summary>
+        public static void MarkStopped(Subscription sub, DateTime now)
+        {
+            sub.Status = SubscriptionStatus.Stopped;
+            sub.UpdatedAt = now;
+            sub.AgreementStopRequestedAt = now;
+        }
+
+        /// <summary>
+        /// Stops every subscription that has not ended whose account is deleted, and marks its agreement to be
+        /// stopped. Returns the subscriptions it stopped.
+        /// </summary>
+        public static async Task<List<Subscription>> StopOpenOfDeletedAccountsAsync(ApplicationDbContext db, CancellationToken ct)
+        {
+            var open = await db.Subscriptions
+                .Where(s => (s.Status == SubscriptionStatus.Active || s.Status == SubscriptionStatus.Pending)
+                            && db.Users.Any(u => u.Id == s.UserId && u.IsDeleted))
+                .ToListAsync(ct);
+            if (open.Count == 0) return open;
+            var now = DateTime.UtcNow;
+            foreach (var sub in open)
+                MarkStopped(sub, now);
+            await db.SaveChangesAsync(ct);
+            return open;
         }
 
         // Stopping is idempotent in Vipps, so each try gets its own key. Vipps answers a reused key with its first

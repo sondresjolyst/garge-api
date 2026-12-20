@@ -233,7 +233,7 @@ public class AccountCleanupTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task A_stop_of_an_agreement_vipps_does_not_know_clears_the_mark()
+    public async Task A_stop_of_an_agreement_vipps_does_not_know_keeps_the_mark()
     {
         using var db = CreateDbContext();
         var sub = Sub("agr_unknown", SubscriptionStatus.Stopped);
@@ -241,14 +241,15 @@ public class AccountCleanupTests : ControllerTestBase
         db.Subscriptions.Add(sub);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         var vipps = new Mock<IVippsService>();
+        // A 404 can come from the wrong environment or base URL while the agreement is still active.
         vipps.Setup(v => v.CancelAgreementAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()))
-            .ThrowsAsync(new HttpRequestException("gone", null, HttpStatusCode.NotFound));
+            .ThrowsAsync(new VippsApiException("gone", null, HttpStatusCode.NotFound));
         vipps.Setup(v => v.GetAgreementAsync(It.IsAny<string>(), It.IsAny<bool?>()))
-            .ThrowsAsync(new HttpRequestException("gone", null, HttpStatusCode.NotFound));
+            .ThrowsAsync(new VippsApiException("gone", null, HttpStatusCode.NotFound));
 
         await StopHandler(db, vipps).OnDeletedAsync(MakeDbUser(), TestContext.Current.CancellationToken);
 
-        Assert.Null(sub.AgreementStopRequestedAt);
+        Assert.NotNull(sub.AgreementStopRequestedAt);
     }
 
     [Theory]
@@ -293,11 +294,13 @@ public class AccountCleanupTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task A_subscription_without_an_agreement_has_nothing_to_stop()
+    public async Task A_subscription_without_an_agreement_id_keeps_its_mark()
     {
+        // Vipps may have created its agreement without the id reaching us.
         using var db = CreateDbContext();
         var sub = Sub("", SubscriptionStatus.Stopped);
         sub.AgreementStopRequestedAt = DateTime.UtcNow;
+        sub.CreatedAt = DateTime.UtcNow.AddDays(-2);
         db.Subscriptions.Add(sub);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         var vipps = new Mock<IVippsService>();
@@ -305,7 +308,7 @@ public class AccountCleanupTests : ControllerTestBase
         await StopHandler(db, vipps).OnDeletedAsync(MakeDbUser(), TestContext.Current.CancellationToken);
 
         vipps.Verify(v => v.CancelAgreementAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
-        Assert.Null(sub.AgreementStopRequestedAt);
+        Assert.NotNull(sub.AgreementStopRequestedAt);
     }
 
     [Theory]

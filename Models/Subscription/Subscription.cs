@@ -81,6 +81,12 @@ namespace garge_api.Models.Subscription
         /// </summary>
         public DateTime? AgreementStopRequestedAt { get; set; }
 
+        /// <summary>
+        /// When the admins were told that the agreement marked by <see cref="AgreementStopRequestedAt"/> cannot be
+        /// stopped from here, so they are told once. Cleared with the mark.
+        /// </summary>
+        public DateTime? AgreementStopAlertedAt { get; set; }
+
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;

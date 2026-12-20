@@ -2005,6 +2005,9 @@ namespace garge_api.Migrations
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
 
+                    b.Property<DateTime?>("AgreementStopAlertedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTime?>("AgreementStopRequestedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -2074,7 +2077,8 @@ namespace garge_api.Migrations
                     b.HasIndex("ProductId");
 
                     b.HasIndex("VippsAgreementId")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("\"VippsAgreementId\" <> ''");
 
                     b.HasIndex("UserId", "Status");
 

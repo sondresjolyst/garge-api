@@ -1876,4 +1876,378 @@ public class SubscriptionsControllerTests : ControllerTestBase
 
         Assert.Equal(19900, Assert.Single(Assert.IsType<List<AdminSubscriptionResponseDto>>(ok.Value)).PriceInOre);
     }
+
+    [Fact]
+    public async Task Initiate_AccountDeletedWhileTheAgreementIsCreated_StopsTheAgreement()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = MockVipps();
+        vipps.Setup(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(),
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()))
+            .Callback(() =>
+            {
+                db.Users.Single().IsDeleted = true;
+                db.SaveChanges();
+            })
+            .ReturnsAsync(new VippsCreateAgreementResponse { AgreementId = "agr_new", VippsConfirmationUrl = "https://vipps.no/confirm/agr_new" });
+
+        var result = await CreateController(db, vipps: vipps).InitiateSubscription(
+            new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+
+        var denied = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(403, denied.StatusCode);
+        Assert.Contains("accountDeleted", JsonSerializer.Serialize(denied.Value));
+        vipps.Verify(v => v.CancelAgreementAsync("agr_new", It.IsAny<string>(), It.IsAny<bool?>()), Times.Once);
+        var sub = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+        Assert.Null(sub.AgreementStopRequestedAt);
+    }
+
+    [Fact]
+    public async Task Webhook_ActivatedForAPendingSubscriptionOfADeletedAccount_StopsIt_AndTellsTheAdmins()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L", IsDeleted = true });
+        var sub = new Subscription { UserId = "user-1", ProductId = 1, VippsAgreementId = "agr_gone", Status = SubscriptionStatus.Pending };
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var notifier = await AdminNotifierAsync(db);
+        var subEmail = new Mock<ISubscriptionEmailService>();
+        var vipps = MockVipps();
+        vipps.Setup(v => v.GetAgreementAsync("agr_gone", It.IsAny<bool?>())).ReturnsAsync(new VippsAgreement { Id = "agr_gone", Status = "ACTIVE" });
+
+        var ctrl = CreateWebhook(db, vipps: vipps, settings: new AppSettings { Id = 1, VippsSubscriptionWebhookSecret = "secret" },
+            subEmail: subEmail.Object, notifier: notifier.Object);
+        SetupValidWebhookRequest(ctrl, JsonSerializer.Serialize(new
+        {
+            agreementId = "agr_gone", msn = "msn-prod", eventId = "evt-gone",
+            eventType = "recurring.agreement-activated.v1", occurred = DateTime.UtcNow
+        }));
+        Assert.Equal(200, await ctrl.Webhook());
+
+        var updated = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, updated.Status);
+        Assert.NotNull(updated.AgreementStopRequestedAt);
+        Assert.Null(updated.StartDate);
+        subEmail.Verify(e => e.SendActivatedAsync(It.IsAny<int>()), Times.Never);
+        notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription",
+            It.Is<string>(m => m.Contains("whose account is deleted") && m.Contains("initial charge")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private static Mock<IVippsService> CreateThrows(params Exception?[] answers)
+    {
+        var vipps = MockVipps();
+        var setup = vipps.SetupSequence(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(),
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()));
+        foreach (var answer in answers)
+            setup = answer == null
+                ? setup.ReturnsAsync(new VippsCreateAgreementResponse { AgreementId = "agr_new", VippsConfirmationUrl = "https://vipps.no/confirm/agr_new" })
+                : setup.ThrowsAsync(answer);
+        return vipps;
+    }
+
+    private Task<IActionResult> InitiateAsync(ApplicationDbContext db, Mock<IVippsService> vipps) =>
+        CreateController(db, vipps: vipps).InitiateSubscription(
+            new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+
+    [Fact]
+    public async Task Initiate_ACreateWhoseAnswerWasLost_IsSentAgainWithTheSameKey()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = CreateThrows(new HttpRequestException("connection reset"), null);
+
+        var result = await InitiateAsync(db, vipps);
+
+        Assert.IsType<OkObjectResult>(result);
+        var sub = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal("agr_new", sub.VippsAgreementId);
+        vipps.Verify(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<int>(), It.IsAny<int>(), $"sub-{sub.Id}"), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task Initiate_ACreateThatFailsTwiceAfterVippsMayHaveAnswered_KeepsTheSubscriptionStoppedAndMarked()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = CreateThrows(new VippsApiException("bad gateway", null, System.Net.HttpStatusCode.BadGateway),
+            new TaskCanceledException("timeout"));
+
+        var result = await InitiateAsync(db, vipps);
+
+        Assert.Equal(502, Assert.IsType<ObjectResult>(result).StatusCode);
+        var sub = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+        Assert.NotNull(sub.AgreementStopRequestedAt);
+        Assert.Equal(string.Empty, sub.VippsAgreementId);
+    }
+
+    [Theory]
+    [InlineData(false, System.Net.HttpStatusCode.BadRequest)]
+    [InlineData(false, System.Net.HttpStatusCode.Unauthorized)]
+    [InlineData(false, System.Net.HttpStatusCode.Forbidden)]
+    [InlineData(true, System.Net.HttpStatusCode.Unauthorized)]
+    public async Task Initiate_ACreateVippsRefused_RemovesTheSubscription_WithoutSendingItAgain(bool tokenFailure, System.Net.HttpStatusCode status)
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        HttpRequestException refusal = tokenFailure
+            ? new VippsAccessTokenException("no token", null, status)
+            : new VippsApiException("refused", null, status);
+        var vipps = CreateThrows(refusal);
+
+        var result = await InitiateAsync(db, vipps);
+
+        Assert.Equal(502, Assert.IsType<ObjectResult>(result).StatusCode);
+        Assert.Empty(db.Subscriptions);
+        vipps.Verify(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task Webhook_AChargeCapturedFromADeletedAccount_TellsTheAdminsToCheckARefund()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L", IsDeleted = true });
+        db.Products.Add(new Product { Id = 61, Name = "Garge Basic", PriceInOre = 5900, Interval = BillingInterval.Monthly, Type = ProductType.Primary, IsActive = true });
+        var sub = new Subscription { UserId = "user-1", ProductId = 61, VippsAgreementId = "agr_gone", Status = SubscriptionStatus.Active };
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var notifier = await AdminNotifierAsync(db);
+        var vipps = MockVipps();
+
+        var ctrl = CreateWebhook(db, vipps: vipps, settings: new AppSettings { Id = 1, VippsSubscriptionWebhookSecret = "secret" }, notifier: notifier.Object);
+        SetupValidWebhookRequest(ctrl, JsonSerializer.Serialize(new
+        {
+            agreementId = "agr_gone", msn = "msn-prod", eventId = "evt-capture", eventType = "recurring.charge-captured.v1",
+            occurred = DateTime.UtcNow, chargeId = "chr-1", amount = 5900, amountCaptured = 5900
+        }));
+        Assert.Equal(200, await ctrl.Webhook());
+
+        notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription",
+            It.Is<string>(m => m.Contains($"subscription #{sub.Id}, whose account is deleted") && m.Contains("Check whether it has to be refunded")),
+            It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+        vipps.Verify(v => v.RefundChargeAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("recurring.agreement-stopped.v1", SubscriptionStatus.Stopped)]
+    [InlineData("recurring.agreement-rejected.v1", SubscriptionStatus.Stopped)]
+    [InlineData("recurring.agreement-expired.v1", SubscriptionStatus.Expired)]
+    public async Task Webhook_AnAgreementThatEnded_ClearsTheStopWaitingOnIt(string eventType, SubscriptionStatus expected)
+    {
+        // A stop done in the Vipps portal releases the subscription and the account it holds.
+        using var db = CreateDbContext();
+        var sub = new Subscription
+        {
+            UserId = "user-1", ProductId = 1, VippsAgreementId = "agr_ended", Status = SubscriptionStatus.Stopped,
+            AgreementStopRequestedAt = DateTime.UtcNow.AddDays(-10), AgreementStopAlertedAt = DateTime.UtcNow.AddDays(-7)
+        };
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var ctrl = CreateWebhook(db, settings: new AppSettings { Id = 1, VippsSubscriptionWebhookSecret = "secret" });
+        SetupValidWebhookRequest(ctrl, JsonSerializer.Serialize(new
+        {
+            agreementId = "agr_ended", msn = "msn-prod", eventId = $"evt-{eventType}", eventType, occurred = DateTime.UtcNow
+        }));
+        Assert.Equal(200, await ctrl.Webhook());
+
+        var updated = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(expected, updated.Status);
+        Assert.Null(updated.AgreementStopRequestedAt);
+        Assert.Null(updated.AgreementStopAlertedAt);
+    }
+
+    // Fails the saves that store an agreement id, the way a dropped database connection would.
+    private sealed class FailingAgreementIdSave(int failures) : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    {
+        private int _failuresLeft = failures;
+
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
+            Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            var storesAnId = eventData.Context!.ChangeTracker.Entries<Subscription>()
+                .Any(e => e.State == EntityState.Modified && e.Property(s => s.VippsAgreementId).IsModified);
+            if (storesAnId && _failuresLeft > 0)
+            {
+                _failuresLeft--;
+                throw new DbUpdateException("Simulated database failure");
+            }
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(3, false)]
+    [InlineData(5, false)]
+    public async Task Initiate_ASaveOfTheAgreementIdThatFails_IsTriedAgain_ThenTheAgreementIsStopped(int failures, bool saved)
+    {
+        var name = Guid.NewGuid().ToString();
+        await using var db = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseInMemoryDatabase(name)
+            .ConfigureWarnings(w => w.Ignore(Microsoft.EntityFrameworkCore.Diagnostics.InMemoryEventId.TransactionIgnoredWarning))
+            .AddInterceptors(new FailingAgreementIdSave(failures)).Options);
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = CreateThrows([null]);
+
+        var result = await InitiateAsync(db, vipps);
+
+        using var check = CreateDbContext(name);
+        var sub = await check.Subscriptions.SingleAsync(TestContext.Current.CancellationToken);
+        if (saved)
+        {
+            Assert.IsType<OkObjectResult>(result);
+            Assert.Equal("agr_new", sub.VippsAgreementId);
+            Assert.Null(sub.AgreementStopRequestedAt);
+            vipps.Verify(v => v.CancelAgreementAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
+        }
+        else
+        {
+            Assert.Equal(502, Assert.IsType<ObjectResult>(result).StatusCode);
+            vipps.Verify(v => v.CancelAgreementAsync("agr_new", It.IsAny<string>(), It.IsAny<bool?>()), Times.Once);
+            if (failures == 3)
+            {
+                // The write as stopped goes through on its second try, so the row no longer holds the user.
+                Assert.Equal("agr_new", sub.VippsAgreementId);
+                Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
+                Assert.Null(sub.AgreementStopRequestedAt);
+            }
+            else
+            {
+                // The row keeps the mark it was made with, so the charge scheduler reports the agreement.
+                Assert.Equal(string.Empty, sub.VippsAgreementId);
+                Assert.NotNull(sub.AgreementStopRequestedAt);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Initiate_AMarkIsSetUntilTheAgreementIdIsSaved()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        DateTime? markWhileCreating = null;
+        var vipps = MockVipps();
+        vipps.Setup(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(),
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()))
+            .Callback(() => markWhileCreating = db.Subscriptions.AsNoTracking().Single().AgreementStopRequestedAt)
+            .ReturnsAsync(new VippsCreateAgreementResponse { AgreementId = "agr_new", VippsConfirmationUrl = "https://vipps.no/confirm/agr_new" });
+
+        Assert.IsType<OkObjectResult>(await InitiateAsync(db, vipps));
+
+        Assert.NotNull(markWhileCreating);
+        Assert.Null((await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).AgreementStopRequestedAt);
+    }
+
+    [Fact]
+    public async Task Initiate_TwoCreatesWithNoKnownOutcome_StillLetTheNextSubscriptionBeSaved_OnPostgres()
+    {
+        // The in-memory provider ignores unique indexes, so this runs on Postgres. Set GARGE_TEST_POSTGRES to a
+        // connection string to run it. It works in a database of its own and drops it afterwards.
+        var connectionString = Environment.GetEnvironmentVariable("GARGE_TEST_POSTGRES");
+        Assert.SkipWhen(string.IsNullOrEmpty(connectionString), "GARGE_TEST_POSTGRES is not set.");
+        var ct = TestContext.Current.CancellationToken;
+        var builder = new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { Database = "garge_test_" + Guid.NewGuid().ToString("N") };
+        var options = new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(builder.ConnectionString).Options;
+        await using var db = new ApplicationDbContext(options);
+        await db.Database.MigrateAsync(ct);
+        try
+        {
+            foreach (var id in new[] { "user-1", "user-2", "user-3" })
+                db.Users.Add(new User { Id = id, UserName = id, Email = $"{id}@x", FirstName = "F", LastName = "L" });
+            db.Products.Add(MakePrimaryProduct());
+            await db.SaveChangesAsync(ct);
+            var lost = () => new VippsApiException("bad gateway", null, System.Net.HttpStatusCode.BadGateway);
+
+            foreach (var userId in new[] { "user-1", "user-2" })
+            {
+                var failing = CreateThrows(lost(), lost());
+                var failed = await CreateController(db, userId, vipps: failing).InitiateSubscription(
+                    new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+                Assert.Equal(502, Assert.IsType<ObjectResult>(failed).StatusCode);
+            }
+            var result = await CreateController(db, "user-3", vipps: CreateThrows([null])).InitiateSubscription(
+                new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+
+            Assert.IsType<OkObjectResult>(result);
+            var rows = await db.Subscriptions.AsNoTracking().OrderBy(s => s.Id).ToListAsync(ct);
+            Assert.Equal(["", "", "agr_new"], rows.Select(s => s.VippsAgreementId));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync(ct);
+        }
+    }
+
+    [Fact]
+    public async Task Migration_GoingBackWithSeveralEmptyAgreementIds_FailsBeforeChangingTheIndex_OnPostgres()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("GARGE_TEST_POSTGRES");
+        Assert.SkipWhen(string.IsNullOrEmpty(connectionString), "GARGE_TEST_POSTGRES is not set.");
+        var ct = TestContext.Current.CancellationToken;
+        var builder = new Npgsql.NpgsqlConnectionStringBuilder(connectionString) { Database = "garge_test_" + Guid.NewGuid().ToString("N") };
+        await using var db = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(builder.ConnectionString).Options);
+        await db.Database.MigrateAsync(ct);
+        try
+        {
+            db.Users.Add(new User { Id = "user-1", UserName = "user-1", Email = "u@x", FirstName = "F", LastName = "L" });
+            db.Products.Add(MakePrimaryProduct());
+            db.Subscriptions.AddRange(
+                new Subscription { UserId = "user-1", ProductId = 1, VippsAgreementId = "", Status = SubscriptionStatus.Stopped },
+                new Subscription { UserId = "user-1", ProductId = 1, VippsAgreementId = "", Status = SubscriptionStatus.Stopped });
+            await db.SaveChangesAsync(ct);
+            var migrator = Microsoft.EntityFrameworkCore.Infrastructure.AccessorExtensions.GetService<Microsoft.EntityFrameworkCore.Migrations.IMigrator>(db);
+
+            // The unique index would fail by itself. The check says why, before the index is dropped.
+            var refused = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => migrator.MigrateAsync("20261220143158_SubscriptionAgreementStopAlerted", cancellationToken: ct));
+            Assert.Contains("no Vipps agreement id", refused.MessageText);
+            Assert.Contains("20261220150000_SubscriptionAgreementIdIndexSkipsEmpty", await db.Database.GetAppliedMigrationsAsync(ct));
+
+            db.Subscriptions.Remove(await db.Subscriptions.FirstAsync(ct));
+            await db.SaveChangesAsync(ct);
+            await migrator.MigrateAsync("20261220143158_SubscriptionAgreementStopAlerted", cancellationToken: ct);
+            Assert.DoesNotContain("20261220150000_SubscriptionAgreementIdIndexSkipsEmpty", await db.Database.GetAppliedMigrationsAsync(ct));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync(ct);
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task Webhook_WithoutAnAgreementId_IsRejected_AndMatchesNoSubscriptionWaitingForItsId(string? agreementId)
+    {
+        using var db = CreateDbContext();
+        var waiting = new Subscription
+        {
+            UserId = "user-1", ProductId = 1, VippsAgreementId = string.Empty, Status = SubscriptionStatus.Pending, AgreementStopRequestedAt = DateTime.UtcNow
+        };
+        db.Subscriptions.Add(waiting);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var ctrl = CreateWebhook(db, settings: new AppSettings { Id = 1, VippsSubscriptionWebhookSecret = "secret" });
+        SetupValidWebhookRequest(ctrl, JsonSerializer.Serialize(new
+        {
+            agreementId, msn = "msn-prod", eventId = "evt-noid", eventType = "recurring.agreement-activated.v1", occurred = DateTime.UtcNow
+        }));
+        await ctrl.Webhook();
+
+        var after = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(SubscriptionStatus.Pending, after.Status);
+        Assert.Null(after.StartDate);
+    }
 }

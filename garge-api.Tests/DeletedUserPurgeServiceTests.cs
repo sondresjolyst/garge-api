@@ -3,6 +3,8 @@ using garge_api.Models.Shop;
 using garge_api.Models.Subscription;
 using garge_api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Xunit;
 
 namespace garge_api.Tests;
@@ -116,58 +118,55 @@ public class DeletedUserPurgeServiceTests
         Assert.Empty(db.Subscriptions);
     }
 
+    [Theory]
+    [InlineData(SubscriptionStatus.Active)]
+    [InlineData(SubscriptionStatus.Pending)]
+    public async Task Purge_OpenSubscription_IsHeldUntilTheSchedulerHasStoppedItsAgreement(SubscriptionStatus status)
+    {
+        using var db = NewDb();
+        AddDeletedUser(db, "u1");
+        var sub = new Subscription { UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, Status = status };
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync(Ct);
+        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct));
+
+        await SubscriptionAgreementStops.StopOpenOfDeletedAccountsAsync(db, Ct);
+        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct));
+        Assert.Single(db.Subscriptions);
+
+        var vipps = new Mock<IVippsService>();
+        await SubscriptionAgreementStops.StopAsync(db, vipps.Object, LiveOnly(), await SubscriptionAgreementStops.PendingAsync(db, Ct),
+            NullLogger.Instance, Ct);
+        vipps.Verify(v => v.CancelAgreementAsync("agr-u1", It.IsAny<string>(), false), Times.Once);
+        Assert.Equal(1, await DeletedUserPurgeService.PurgeAsync(db, Ct));
+        Assert.Empty(db.Subscriptions);
+    }
+
     private static VippsSettings LiveOnly() => new()
     {
         BaseUrl = "https://api.vipps.no", ClientId = "id", ClientSecret = "s", SubscriptionKey = "k", MerchantSerialNumber = "m",
     };
 
     [Theory]
+    [InlineData(false, 1)]
     [InlineData(true, 1)]
-    [InlineData(false, 0)]
-    public async Task Purge_AMarkOlderThan30Days_StopsHolding_OnlyInAnEnvironmentWithoutCredentials(bool isTest, int expectedPurged)
+    [InlineData(false, 400)]
+    [InlineData(true, 2000)]
+    public async Task Purge_AMark_HoldsTheUserAndTheAgreementId_HoweverOld(bool isTest, int daysMarked)
     {
-        // Only live credentials are set, so a test subscription cannot be stopped from here.
         using var db = NewDb();
         AddDeletedUser(db, "u1");
         db.Subscriptions.Add(new Subscription
         {
             UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, IsTest = isTest,
-            Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddDays(-31),
-        });
-        await db.SaveChangesAsync(Ct);
-
-        Assert.Equal(expectedPurged, await DeletedUserPurgeService.PurgeAsync(db, Ct, LiveOnly()));
-        Assert.Equal(1 - expectedPurged, db.Subscriptions.Count());
-    }
-
-    [Fact]
-    public async Task Purge_AYoungMark_HoldsTheUser_EvenWithoutCredentials()
-    {
-        using var db = NewDb();
-        AddDeletedUser(db, "u1");
-        db.Subscriptions.Add(new Subscription
-        {
-            UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, IsTest = true,
-            Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddDays(-29),
-        });
-        await db.SaveChangesAsync(Ct);
-
-        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct, LiveOnly()));
-    }
-
-    [Fact]
-    public async Task Purge_WithoutSettings_AnOldMarkStillHolds()
-    {
-        using var db = NewDb();
-        AddDeletedUser(db, "u1");
-        db.Subscriptions.Add(new Subscription
-        {
-            UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, IsTest = true,
-            Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddYears(-2),
+            Status = SubscriptionStatus.Stopped, AgreementStopRequestedAt = DateTime.UtcNow.AddDays(-daysMarked),
         });
         await db.SaveChangesAsync(Ct);
 
         Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct));
+        var kept = await db.Subscriptions.SingleAsync(Ct);
+        Assert.Equal("agr-u1", kept.VippsAgreementId);
+        Assert.Equal(isTest, kept.IsTest);
     }
 
     [Fact]

@@ -138,6 +138,7 @@ namespace garge_api.Services
                     .Where(s => s.ProductId == change.ProductId
                                 && s.Status == SubscriptionStatus.Active
                                 && s.UnitPriceInOre < change.NewPriceInOre
+                                && !db.Users.Any(u => u.Id == s.UserId && u.IsDeleted)
                                 && !db.PriceChangeNotices.Any(n => n.PriceChangeId == change.Id && n.SubscriptionId == s.Id))
                     .Select(s => s.Id)
                     .ToListAsync(ct);
@@ -152,7 +153,9 @@ namespace garge_api.Services
             var pending = await db.PriceChangeNotices
                 .Include(n => n.PriceChange)
                 .Include(n => n.Subscription)
-                .Where(n => n.NotifiedAt == null && n.PriceChange!.CancelledAt == null && n.Subscription!.Status == SubscriptionStatus.Active)
+                .Where(n => n.NotifiedAt == null && n.PriceChange!.CancelledAt == null && n.Subscription!.Status == SubscriptionStatus.Active
+                            // A deleted account is not told of a new price, and its ceiling is not raised.
+                            && !db.Users.Any(u => u.Id == n.Subscription.UserId && u.IsDeleted))
                 .ToListAsync(ct);
 
             foreach (var notice in pending)

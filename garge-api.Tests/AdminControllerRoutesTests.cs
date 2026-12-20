@@ -18,7 +18,7 @@ public class AdminControllerRoutesTests
             .SelectMany(m => m.GetCustomAttributes<HttpMethodAttribute>().SelectMany(a => a.HttpMethods.Select(verb => $"{verb} {a.Template}")));
 
     [Fact]
-    public void ServesOnlyTheAdminSettingsStatsDevicesAndUserDeleteRoutes()
+    public void ServesOnlyTheAdminSettingsStatsDevicesUserDeleteAndAgreementStopRoutes()
     {
         Assert.Equal(
             [
@@ -27,6 +27,7 @@ public class AdminControllerRoutesTests
                 "GET /api/admin/security-settings",
                 "GET /api/admin/settings",
                 "GET /api/admin/stats",
+                "POST /api/admin/subscriptions/{id:int}/agreement-stop/clear",
                 "PUT /api/admin/security-settings",
                 "PUT /api/admin/settings",
             ],
