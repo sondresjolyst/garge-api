@@ -178,6 +178,22 @@ public class SensorSecurityControllerTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task Enable_WhileTheSensorIsTurnedOff_Returns409WithCode()
+    {
+        var db = CreateDbContext();
+        SeedEntitledOwner(db);
+        (await db.UserSensors.SingleAsync(Ct)).SuspendedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(Ct);
+        var (controller, _) = Build(db);
+
+        var result = await controller.UpdateSecurity(SensorId, new UpdateSensorSecurityDto { Enabled = true }, Ct);
+
+        Assert.IsType<ConflictObjectResult>(result);
+        Assert.Equal(SecurityMode.ErrorCodes.SensorOff, ErrorCode(result));
+        Assert.Empty(db.UserSensorSecurities);
+    }
+
+    [Fact]
     public async Task Enable_Succeeds_ReturnsPendingAndRequests600()
     {
         var db = CreateDbContext();

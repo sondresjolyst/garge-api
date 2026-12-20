@@ -58,6 +58,7 @@ namespace garge_api.Constants
             public const string UnsupportedSensor = "unsupported_sensor";
             public const string UnsupportedHardware = "unsupported_hardware";
             public const string SecurityNeedsAlertChannel = "security_needs_alert_channel";
+            public const string SensorOff = "sensor_off";
         }
     }
 

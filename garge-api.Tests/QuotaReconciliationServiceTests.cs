@@ -5,6 +5,7 @@ using garge_api.Models.Subscription;
 using garge_api.Services;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Caching.Memory;
+using Moq;
 using Xunit;
 
 namespace garge_api.Tests;
@@ -40,9 +41,13 @@ public class QuotaReconciliationServiceTests : ControllerTestBase
             Owned("u", 3, t0.AddDays(2)));
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var suspended = await QuotaReconciliationService.ReconcileAsync(db, Capacity(db), TestContext.Current.CancellationToken);
+        var rules = new Mock<IAutomationRuleReconciler>();
+
+        var suspended = await QuotaReconciliationService.ReconcileAsync(db, Capacity(db), rules.Object, TestContext.Current.CancellationToken);
 
         Assert.Equal(2, suspended);
+        // The rules of the suspended sensors stop running.
+        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.OrderBy(x => x).SequenceEqual(new[] { 2, 3 })), It.IsAny<CancellationToken>()), Times.Once);
         Assert.Null(db.UserSensors.Single(x => x.SensorId == 1).SuspendedAt);   // oldest kept
         Assert.NotNull(db.UserSensors.Single(x => x.SensorId == 2).SuspendedAt); // newest suspended
         Assert.NotNull(db.UserSensors.Single(x => x.SensorId == 3).SuspendedAt);
@@ -56,7 +61,7 @@ public class QuotaReconciliationServiceTests : ControllerTestBase
         db.UserSensors.Add(Owned("u", 1, new DateTime(2021, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var suspended = await QuotaReconciliationService.ReconcileAsync(db, Capacity(db), TestContext.Current.CancellationToken);
+        var suspended = await QuotaReconciliationService.ReconcileAsync(db, Capacity(db), Mock.Of<IAutomationRuleReconciler>(), TestContext.Current.CancellationToken);
 
         Assert.Equal(0, suspended);
         Assert.Null(db.UserSensors.Single().SuspendedAt);
@@ -71,7 +76,7 @@ public class QuotaReconciliationServiceTests : ControllerTestBase
         db.UserSensors.AddRange(Owned("u", 1, t0), Owned("u", 2, t0.AddDays(1)));
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var suspended = await QuotaReconciliationService.ReconcileAsync(db, Capacity(db), TestContext.Current.CancellationToken);
+        var suspended = await QuotaReconciliationService.ReconcileAsync(db, Capacity(db), Mock.Of<IAutomationRuleReconciler>(), TestContext.Current.CancellationToken);
 
         Assert.Equal(2, suspended);
         Assert.All(db.UserSensors.ToList(), us => Assert.NotNull(us.SuspendedAt));
@@ -88,7 +93,7 @@ public class QuotaReconciliationServiceTests : ControllerTestBase
         db.UserSensors.AddRange(Owned("u", 1, t0), Owned("u", 2, t0.AddDays(1)));
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var suspended = await QuotaReconciliationService.ReconcileAsync(db, Capacity(db), TestContext.Current.CancellationToken);
+        var suspended = await QuotaReconciliationService.ReconcileAsync(db, Capacity(db), Mock.Of<IAutomationRuleReconciler>(), TestContext.Current.CancellationToken);
 
         Assert.Equal(0, suspended);
         Assert.All(db.UserSensors.ToList(), us => Assert.Null(us.SuspendedAt));

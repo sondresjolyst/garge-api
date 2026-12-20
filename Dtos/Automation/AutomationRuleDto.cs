@@ -18,7 +18,7 @@
         public string? ElectricityPriceOperator { get; set; }
         public double? TimerDurationHours { get; set; }
         public DateTime? TimerActivatedAt { get; set; }
-        /// <summary>Whether one user can edit both the sensor and the socket, so the rule runs.</summary>
+        /// <summary>Whether one user can edit both the sensor and the socket and both sensors giving that access are on, so the rule runs.</summary>
         public bool Runnable { get; set; }
     }
 }

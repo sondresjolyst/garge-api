@@ -20,7 +20,7 @@ namespace garge_api.Tests;
 /// </summary>
 public class SensorSuspensionTests : ControllerTestBase
 {
-    private SensorController CreateController(ApplicationDbContext db, string userId, bool isAdmin = false)
+    private SensorController CreateController(ApplicationDbContext db, string userId, bool isAdmin = false, IAutomationRuleReconciler? rules = null)
     {
         var ownership = new Mock<IDeviceOwnershipService>();
         ownership.Setup(o => o.CanUserAccessSensorAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -34,7 +34,7 @@ public class SensorSuspensionTests : ControllerTestBase
 
         var capacity = new SubscriptionCapacityService(db, new MemoryCache(new MemoryCacheOptions()));
         var controller = new SensorController(db, MockMapper.Object, NullLogger<SensorController>.Instance, ownership.Object, hub.Object, capacity,
-            new PermissionService(db), Mock.Of<ISecurityModeService>(), Mock.Of<IAutomationRuleReconciler>());
+            new PermissionService(db), Mock.Of<ISecurityModeService>(), rules ?? Mock.Of<IAutomationRuleReconciler>());
         controller.ControllerContext = MakeControllerContext(userId, isAdmin);
         return controller;
     }
@@ -97,10 +97,14 @@ public class SensorSuspensionTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var result = await CreateController(db, "u").SuspendSensor(1);
+        var rules = new Mock<IAutomationRuleReconciler>();
+
+        var result = await CreateController(db, "u", rules: rules.Object).SuspendSensor(1);
 
         Assert.IsType<OkObjectResult>(result);
         Assert.NotNull(db.UserSensors.Single().SuspendedAt);
+        // Its rules and Garge Security stop while it is off.
+        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -120,10 +124,13 @@ public class SensorSuspensionTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var result = await CreateController(db, "u").ActivateSensor(1);
+        var rules = new Mock<IAutomationRuleReconciler>();
+
+        var result = await CreateController(db, "u", rules: rules.Object).ActivateSensor(1);
 
         Assert.IsType<OkObjectResult>(result);
         Assert.Null(db.UserSensors.Single().SuspendedAt);
+        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]

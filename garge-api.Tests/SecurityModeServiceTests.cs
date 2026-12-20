@@ -497,6 +497,38 @@ public class SecurityModeServiceTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task Reconcile_AfterSensorTurnedOff_TurnsSecurityOffAndSaysWhy()
+    {
+        var db = CreateDbContext();
+        var (service, publisher, notifier) = await EnabledAsync(db);
+        (await db.UserSensors.SingleAsync(Ct)).SuspendedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(Ct);
+
+        await service.ReconcileSensorAsync(SensorId, Ct);
+
+        Assert.False((await db.UserSensorSecurities.SingleAsync(Ct)).Enabled);
+        VerifyPublished(publisher, 3600, false, null, Times.Once());
+        notifier.Verify(n => n.NotifyUserAsync(Owner, "Garge Security turned off",
+            It.Is<string>(m => m.Contains("This sensor is turned off")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    // The sensor has a second owner who keeps it on, so the charging rule still runs through them. The owner
+    // who turned it off must not keep the device armed.
+    [Fact]
+    public async Task Recompute_OwnerWhoTurnedTheSensorOff_DoesNotArmTheDevice()
+    {
+        var db = CreateDbContext();
+        var (service, publisher, _) = await EnabledAsync(db);
+        AddOwner(db, "owner-2");
+        (await db.UserSensors.SingleAsync(us => us.UserId == Owner, Ct)).SuspendedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(Ct);
+
+        await service.RecomputeDeviceAsync(Device, Ct);
+
+        VerifyPublished(publisher, 3600, false, null, Times.Once());
+    }
+
+    [Fact]
     public async Task Reconcile_AfterChargingRuleDeleted_TurnsSecurityOff()
     {
         var db = CreateDbContext();

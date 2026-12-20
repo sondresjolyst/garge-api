@@ -822,4 +822,149 @@ public class AutomationControllerTests : ControllerTestBase
         var rule = Assert.Single(Assert.IsAssignableFrom<IEnumerable<AutomationRuleDto>>(ok.Value));
         Assert.Equal((5, true), (rule.SensorId, rule.Runnable));
     }
+
+    private static void TurnOff(ApplicationDbContext db, string userId, int sensorId)
+    {
+        db.SaveChanges();
+        db.UserSensors.Single(us => us.UserId == userId && us.SensorId == sensorId).SuspendedAt = DateTime.UtcNow;
+        db.SaveChanges();
+    }
+
+    private static async Task<List<AutomationRuleDto>> ListAsync(garge_api.Controllers.AutomationController controller, bool includeNotRunnable = false)
+    {
+        var result = await controller.GetRules(TestContext.Current.CancellationToken, includeNotRunnable);
+        var ok = Assert.IsType<OkObjectResult>(result.Result);
+        return Assert.IsAssignableFrom<IEnumerable<AutomationRuleDto>>(ok.Value).ToList();
+    }
+
+    // The caller owns gateway sensor 5, whose hub found socket 10, and battery sensor 9 on another hub. Both
+    // sensors have a rule to socket 10.
+    private ApplicationDbContext SeedTwoRulesOfOneOwner()
+    {
+        var db = SeedCallerAndOtherOwner();
+        AddSensor(db, "user-1", 9, "hub-9");
+        db.AutomationRules.AddRange(MakeRule(targetId: 10, sensorId: 5), MakeRule(targetId: 10, sensorId: 9));
+        db.SaveChanges();
+        return db;
+    }
+
+    [Fact]
+    public async Task AdminFeed_RuleSensorTurnedOff_RuleLeavesTheFeed()
+    {
+        var db = SeedTwoRulesOfOneOwner();
+        TurnOff(db, "user-1", 9);
+
+        var rules = await ListAsync(CreateAutomationController(db, isAdmin: true));
+
+        Assert.Equal(new[] { 5 }, rules.Select(r => r.SensorId));
+    }
+
+    [Fact]
+    public async Task AdminFeed_SensorThatFoundTheSocketTurnedOff_RuleLeavesTheFeed()
+    {
+        var db = SeedTwoRulesOfOneOwner();
+        TurnOff(db, "user-1", 5);
+
+        Assert.Empty(await ListAsync(CreateAutomationController(db, isAdmin: true)));
+    }
+
+    [Fact]
+    public async Task AdminFeed_OwnerTurnsOffASharedSensor_EditShareStopsRunningTheRule()
+    {
+        // A friend shares battery sensor 9 with the caller for editing, and the caller's rule charges it from
+        // socket 10. The friend turning sensor 9 off stops the rule, or a sensor nobody pays for keeps working.
+        var db = SeedCallerAndOtherOwner();
+        AddSensor(db, "friend", 9, "hub-9");
+        AddSensor(db, "user-1", 9, "hub-9", isOwner: false, permission: SharePermission.Edit);
+        db.AutomationRules.Add(MakeRule(targetId: 10, sensorId: 9));
+        db.SaveChanges();
+        Assert.Single(await ListAsync(CreateAutomationController(db, isAdmin: true)));
+
+        TurnOff(db, "friend", 9);
+
+        Assert.Empty(await ListAsync(CreateAutomationController(db, isAdmin: true)));
+    }
+
+    [Fact]
+    public async Task AdminFeed_OneOfTwoOwnersTurnsTheSensorOff_TheirRuleStops()
+    {
+        // Sensor 9 has two owners. Only the caller reaches socket 10, so only the caller's sensor being on counts.
+        var db = SeedCallerAndOtherOwner();
+        AddSensor(db, "user-1", 9, "hub-9");
+        AddSensor(db, "co-owner", 9, "hub-9");
+        db.AutomationRules.Add(MakeRule(targetId: 10, sensorId: 9));
+        db.SaveChanges();
+
+        TurnOff(db, "user-1", 9);
+
+        Assert.Empty(await ListAsync(CreateAutomationController(db, isAdmin: true)));
+    }
+
+    [Fact]
+    public async Task GetRules_AdminAsksForRulesThatCannotRun_TurnedOffSensorMarkedNotRunnable()
+    {
+        var db = SeedTwoRulesOfOneOwner();
+        TurnOff(db, "user-1", 9);
+
+        var rules = await ListAsync(CreateControllerInRole(db, RoleNames.Admin), includeNotRunnable: true);
+
+        Assert.Equal(new[] { (5, true), (9, false) }, rules.Select(r => (r.SensorId, r.Runnable)).OrderBy(x => x.SensorId));
+    }
+
+    [Fact]
+    public async Task GetRules_OwnerTurnedASensorOff_StillSeesTheRuleMarkedNotRunnable()
+    {
+        var db = SeedTwoRulesOfOneOwner();
+        TurnOff(db, "user-1", 9);
+
+        var rules = await ListAsync(CreateAutomationController(db));
+
+        Assert.Equal(new[] { (5, true), (9, false) }, rules.Select(r => (r.SensorId, r.Runnable)).OrderBy(x => x.SensorId));
+    }
+
+    [Fact]
+    public async Task SensorTurnedOff_OwnerCanStillChangeAndDeleteTheRule()
+    {
+        var db = SeedTwoRulesOfOneOwner();
+        TurnOff(db, "user-1", 9);
+        var rule = db.AutomationRules.Single(r => r.SensorId == 9);
+        var controller = CreateAutomationController(db);
+
+        var updated = await controller.UpdateRule(rule.Id, MakeUpdateDto(9));
+
+        var dto = Assert.IsType<AutomationRuleDto>(Assert.IsType<OkObjectResult>(updated.Result).Value);
+        Assert.False(dto.Runnable);
+        Assert.Equal(12.4, db.AutomationRules.Single(r => r.Id == rule.Id).Threshold);
+        Assert.IsType<NoContentResult>(await controller.DeleteRule(rule.Id));
+        Assert.DoesNotContain(db.AutomationRules, r => r.Id == rule.Id);
+    }
+
+    [Fact]
+    public async Task CreateRule_OnATurnedOffSensor_SavedButNotRunnable()
+    {
+        var db = SeedCallerAndOtherOwner();
+        TurnOff(db, "user-1", 5);
+
+        var result = await CreateAutomationController(db).CreateRule(MakeCreateDto());
+
+        var dto = Assert.IsType<AutomationRuleDto>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.False(dto.Runnable);
+        Assert.Single(db.AutomationRules);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TimerStart_RuleOnATurnedOffSensor_RefusedSoTheOperatorLeavesTheSocketOff(bool isAdmin)
+    {
+        var db = SeedTwoRulesOfOneOwner();
+        var running = db.AutomationRules.Single(r => r.SensorId == 5);
+        var stopped = db.AutomationRules.Single(r => r.SensorId == 9);
+        TurnOff(db, "user-1", 9);
+        var controller = CreateAutomationController(db, isAdmin: isAdmin);
+
+        Assert.IsType<NoContentResult>(await controller.TimerStart(running.Id));
+        Assert.IsType<ConflictObjectResult>(await controller.TimerStart(stopped.Id));
+        Assert.Null(db.AutomationRules.Single(r => r.Id == stopped.Id).TimerActivatedAt);
+    }
 }

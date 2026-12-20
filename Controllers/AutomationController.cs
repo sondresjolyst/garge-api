@@ -55,6 +55,17 @@ namespace garge_api.Controllers
             return dto;
         }
 
+        /// <summary>The ids among the given rules that can run.</summary>
+        private async Task<HashSet<int>> RunnableIdsAsync(IReadOnlyCollection<int> ruleIds, CancellationToken ct = default)
+            => (await _context.AutomationRules
+                    .Where(r => ruleIds.Contains(r.Id))
+                    .WhereRunnable(_context)
+                    .Select(r => r.Id)
+                    .ToListAsync(ct))
+                .ToHashSet();
+
+        private async Task<bool> IsRunnableAsync(int ruleId) => (await RunnableIdsAsync([ruleId])).Count > 0;
+
         private bool IsAutomationAdmin() => User.IsInAnyRole(RoleNames.Admin, RoleNames.AutomationAdmin);
 
         private const string NotRunnableMessage =
@@ -139,7 +150,7 @@ namespace garge_api.Controllers
             await _context.SaveChangesAsync();
             await ReconcileSecurityAsync(rule.SensorId);
 
-            return Ok(ToDto(rule, runnable: true));
+            return Ok(ToDto(rule, await IsRunnableAsync(rule.Id)));
         }
 
         /// <summary>
@@ -194,14 +205,14 @@ namespace garge_api.Controllers
                 return Ok(runnableRules.Select(r => ToDto(r, runnable: true)).ToList());
             }
 
-            // Everyone else gets the rules they can edit both ends of.
-            var accessibleRules = (await _context.AutomationRules.AsNoTracking()
-                    .WhereUserCanEditBothEnds(_context, User.GetUserId())
-                    .ToListAsync(ct))
-                .Select(r => ToDto(r, runnable: true))
-                .ToList();
+            // Everyone else gets the rules they can edit both ends of, also while a sensor is turned off, so they
+            // can still change or delete them. Runnable tells them which rules run.
+            var accessibleRules = await _context.AutomationRules.AsNoTracking()
+                .WhereUserCanEditBothEnds(_context, User.GetUserId())
+                .ToListAsync(ct);
+            var accessibleRunnableIds = await RunnableIdsAsync(accessibleRules.Select(r => r.Id).ToList(), ct);
 
-            return Ok(accessibleRules);
+            return Ok(accessibleRules.Select(r => ToDto(r, accessibleRunnableIds.Contains(r.Id))).ToList());
         }
 
         /// <summary>
@@ -247,7 +258,7 @@ namespace garge_api.Controllers
             await _context.SaveChangesAsync();
             await ReconcileSecurityAsync(previousSensorId, rule.SensorId);
 
-            return Ok(ToDto(rule, runnable: true));
+            return Ok(ToDto(rule, await IsRunnableAsync(rule.Id)));
         }
 
         /// <summary>
@@ -257,6 +268,7 @@ namespace garge_api.Controllers
         [SwaggerOperation(Summary = "Starts the timer on a timed automation rule.")]
         [SwaggerResponse(204, "Timer started.")]
         [SwaggerResponse(404, "Rule not found.")]
+        [SwaggerResponse(409, "The rule cannot run.")]
         public async Task<IActionResult> TimerStart(int id)
         {
             var rule = await _context.AutomationRules.FindAsync(id);
@@ -265,6 +277,11 @@ namespace garge_api.Controllers
 
             if (!await CanUseRuleAsync(rule))
                 return NotFound();
+
+            // The operator turns the socket on only after this succeeds, so a rule that stopped running since
+            // the operator read the feed never switches it.
+            if (!await IsRunnableAsync(rule.Id))
+                return Conflict(new { message = "This rule cannot run." });
 
             rule.TimerActivatedAt = DateTime.UtcNow;
             await _context.SaveChangesAsync();

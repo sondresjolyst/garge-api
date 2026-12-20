@@ -17,6 +17,7 @@ namespace garge_api.Services
         UnsupportedSensor,
         UnsupportedHardware,
         InvalidChargingThreshold,
+        SensorOff,
     }
 
     /// <summary>
@@ -101,6 +102,9 @@ namespace garge_api.Services
             // has not heard from yet.
             if (enabled && await db.Sensors.AnyAsync(s => s.Id == sensorId && s.SecurityCapable == false, ct))
                 return SecuritySetResult.UnsupportedHardware;
+
+            if (enabled && await db.UserSensors.AnyAsync(us => us.UserId == userId && us.SensorId == sensorId && us.IsOwner && us.SuspendedAt != null, ct))
+                return SecuritySetResult.SensorOff;
 
             var row = await db.UserSensorSecurities.FirstOrDefaultAsync(r => r.UserId == userId && r.SensorId == sensorId, ct);
             var now = DateTime.UtcNow;
@@ -216,6 +220,7 @@ namespace garge_api.Services
                 var entitled = await permissions.GetUsersWithPermissionAsync(
                     enabledRows.Select(r => r.UserId), PermissionNames.GargeSecurity, ct);
                 var owners = await OwnerPairsAsync([sensorId], ct);
+                var ownersWithSensorOn = await OwnerPairsAsync([sensorId], ct, sensorOn: true);
                 var rule = await FindChargingRuleAsync(sensorId, ct);
                 var capable = await db.Sensors.Where(s => s.Id == sensorId).Select(s => s.SecurityCapable).FirstOrDefaultAsync(ct);
                 var provenState = await db.SensorSecurityStates.FirstOrDefaultAsync(s => s.SensorId == sensorId, ct);
@@ -231,7 +236,9 @@ namespace garge_api.Services
                     }
 
                     string? message = null;
-                    if (!entitled.Contains(row.UserId))
+                    if (!ownersWithSensorOn.Contains((row.UserId, row.SensorId)))
+                        message = "This sensor is turned off, so Garge Security has been turned off. Turn Garge Security on again after you turn the sensor on.";
+                    else if (!entitled.Contains(row.UserId))
                         message = "Garge Security is no longer available on your account, so it has been turned off.";
                     // Firmware that takes no settings never acks, so the sensor would sit
                     // enabled and unarmed with nothing watching the battery. A device that
@@ -240,7 +247,7 @@ namespace garge_api.Services
                     else if (capable == false && provenState?.AppliedSleepSeconds == null)
                         message = "This sensor's hardware does not support Garge Security, so it has been turned off.";
                     else if (rule == null)
-                        message = "The charging automation it needs was removed or changed, so Garge Security has been turned off.";
+                        message = "The charging automation it needs was removed, changed or can no longer run, so Garge Security has been turned off.";
 
                     if (message == null)
                     {
@@ -299,7 +306,8 @@ namespace garge_api.Services
             var entitled = enabledRows.Count == 0
                 ? []
                 : await permissions.GetUsersWithPermissionAsync(enabledRows.Select(r => r.UserId), PermissionNames.GargeSecurity, ct);
-            var owners = await OwnerPairsAsync(sensorIds, ct);
+            // An owner who turned the sensor off does not keep the device armed.
+            var owners = await OwnerPairsAsync(sensorIds, ct, sensorOn: true);
             var wanting = enabledRows
                 .Where(r => entitled.Contains(r.UserId) && owners.Contains((r.UserId, r.SensorId)))
                 .ToList();
@@ -535,9 +543,10 @@ namespace garge_api.Services
             return (SecurityMode.States.Pending, SecurityMode.Reasons.AwaitingWake);
         }
 
-        internal async Task<HashSet<(string UserId, int SensorId)>> OwnerPairsAsync(IReadOnlyCollection<int> sensorIds, CancellationToken ct)
+        /// <summary>The owners of the sensors, or with <paramref name="sensorOn"/> only the owners who have not turned theirs off.</summary>
+        internal async Task<HashSet<(string UserId, int SensorId)>> OwnerPairsAsync(IReadOnlyCollection<int> sensorIds, CancellationToken ct, bool sensorOn = false)
             => (await db.UserSensors
-                    .Where(us => us.IsOwner && sensorIds.Contains(us.SensorId))
+                    .Where(us => us.IsOwner && sensorIds.Contains(us.SensorId) && (!sensorOn || us.SuspendedAt == null))
                     .Select(us => new { us.UserId, us.SensorId })
                     .ToListAsync(ct))
                 .Select(x => (x.UserId, x.SensorId))

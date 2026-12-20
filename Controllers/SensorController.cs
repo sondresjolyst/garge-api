@@ -896,7 +896,7 @@ namespace garge_api.Controllers
             return Ok(shares);
         }
 
-        /// <summary>Turns off an owned sensor, hiding its data and freeing its capacity slot.</summary>
+        /// <summary>Turns off an owned sensor, hiding its data, stopping its rules and freeing its capacity slot.</summary>
         [HttpPost("{id}/suspend")]
         [Authorize]
         [SwaggerOperation(Summary = "Suspend (turn off) an owned sensor.")]
@@ -915,6 +915,8 @@ namespace garge_api.Controllers
                 await _context.SaveChangesAsync();
                 _ownership.InvalidateSensor(id);
                 _logger.LogInformation("Sensor suspended by user {@LogData}", new { CallerUserId = User.GetUserId(), id });
+                // Rules stop running while the sensor is off.
+                await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
             }
             return Ok(new { message = "Sensor turned off.", suspended = true });
         }
@@ -944,6 +946,7 @@ namespace garge_api.Controllers
                 await _context.SaveChangesAsync();
                 _ownership.InvalidateSensor(id);
                 _logger.LogInformation("Sensor activated by user {@LogData}", new { CallerUserId = User.GetUserId(), id });
+                await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
             }
             return Ok(new { message = "Sensor turned on.", suspended = false });
         }
