@@ -16,7 +16,10 @@ namespace garge_api.Services
     /// </summary>
     public interface IAnonymizationService
     {
-        /// <summary>Anonymize the telemetry exclusive to a sensor ownership period, then delete the period. Returns readings moved.</summary>
+        /// <summary>
+        /// Anonymize the telemetry exclusive to a sensor ownership period, then delete the period. Readings of the
+        /// switches the sensor's device found go too when no one else can read them. Returns sensor readings moved.
+        /// </summary>
         Task<int> AnonymizeSensorPeriodAsync(int periodId, CancellationToken ct = default);
 
         /// <summary>Anonymize the telemetry exclusive to a switch ownership period, then delete the period. Returns readings moved.</summary>
@@ -25,7 +28,8 @@ namespace garge_api.Services
         /// <summary>
         /// Anonymize a switch's telemetry inside [start, end) that no one who still owns it can read: not covered by
         /// an ownership period of the switch, nor by one of a sensor whose device found it. Share periods do not
-        /// count. Used when the purge removes the last owner of the sensor a socket was reached through.
+        /// count. Used when a sensor ownership period is anonymized and when the purge removes the last owner of the
+        /// sensor a socket was reached through.
         /// </summary>
         Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, CancellationToken ct = default);
     }
@@ -78,8 +82,8 @@ namespace garge_api.Services
                 .Where(sd => sd.SensorId == sensorId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId && !q.FromShare
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
-            var sensorType = await _db.Sensors.Where(s => s.Id == sensorId).Select(s => s.Type).FirstOrDefaultAsync(ct);
-            var moved = await MoveReadingsAsync(exclusive, sensorType ?? "unknown", ct);
+            var sensor = await _db.Sensors.Where(s => s.Id == sensorId).Select(s => new { s.Type, s.ParentName }).FirstOrDefaultAsync(ct);
+            var moved = await MoveReadingsAsync(exclusive, sensor?.Type ?? "unknown", ct);
 
             // Derived battery data in the exclusive range is regenerable from raw voltage — drop it.
             var batteryHealth = await _db.BatteryHealthData
@@ -122,6 +126,19 @@ namespace garge_api.Services
 
             _db.SensorOwnershipPeriods.Remove(period);
             await _db.SaveChangesAsync(ct);
+
+            // The owner read the switches the device found through this period, so their readings from it lose that
+            // cover. Readings a switch owner or another sensor owner can still read stay.
+            var parentName = sensor?.ParentName;
+            if (!string.IsNullOrEmpty(parentName))
+            {
+                var foundSwitchIds = await _db.Switches
+                    .Where(sw => _db.DiscoveredDevices.Any(dd => dd.DiscoveredBy == parentName && dd.Target == sw.Name))
+                    .Select(sw => sw.Id)
+                    .ToListAsync(ct);
+                foreach (var switchId in foundSwitchIds)
+                    await AnonymizeSwitchWindowAsync(switchId, start, end, ct);
+            }
 
             _logger.LogInformation("Anonymized sensor period {PeriodId} (sensor {SensorId}): moved {Moved} readings", periodId, sensorId, moved);
             return moved;
@@ -182,6 +199,9 @@ namespace garge_api.Services
         /// (Timestamp, Id) order, and saves after each chunk. Each chunk starts after the last row of the one before,
         /// so the query never reads from the start again. The series is saved with the first chunk.
         /// Returns the number of readings moved.
+        /// <para>Without a transaction around the caller, a failure after some chunks leaves those chunks moved and
+        /// the period in place. The next run moves the rest into a second series, so no reading stays raw or is
+        /// copied twice. The unclaimed-history job and account deletion run it inside one transaction.</para>
         /// </summary>
         private async Task<int> MoveReadingsAsync<T>(IQueryable<T> readings, string sourceType, CancellationToken ct) where T : class, ITelemetryReading
         {

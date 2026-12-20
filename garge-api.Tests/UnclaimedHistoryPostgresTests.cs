@@ -1,9 +1,13 @@
+using System.Data.Common;
+using garge_api.Helpers;
 using garge_api.Models;
+using garge_api.Models.Anonymized;
 using garge_api.Models.Mqtt;
 using garge_api.Models.Sensor;
 using garge_api.Models.Switch;
 using garge_api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Npgsql;
@@ -41,10 +45,14 @@ public class UnclaimedHistoryPostgresTests
         }
     }
 
-    private static Task<int> RunJobAsync(ApplicationDbContext db, IAnonymizationService? anonymizer = null) =>
-        UnclaimedHistoryAnonymizationService.AnonymizeExpiredAsync(db,
+    private static Task<int> RunJobAsync(ApplicationDbContext db, IAnonymizationService? anonymizer = null, DateTime? now = null) =>
+        UnclaimedHistoryAnonymizationService.RunOnceAsync(db,
             anonymizer ?? new AnonymizationService(db, NullLogger<AnonymizationService>.Instance),
-            NullLogger.Instance, SuspendedSensorPurgeService.Retention, Ct);
+            NullLogger.Instance, SuspendedSensorPurgeService.Retention, now ?? DateTime.UtcNow, Ct);
+
+    // A second context on the same database, with interceptors, for a run that something happens to part way.
+    private static ApplicationDbContext ContextWith(ApplicationDbContext db, params IInterceptor[] interceptors) =>
+        new(new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(db.Database.GetConnectionString()).AddInterceptors(interceptors).Options);
 
     private static void AddUser(ApplicationDbContext db, string id) =>
         db.Users.Add(new User { Id = id, UserName = id, Email = $"{id}@example.com", FirstName = "Test", LastName = "User" });
@@ -302,4 +310,198 @@ public class UnclaimedHistoryPostgresTests
         Assert.Equal(AnonymizationService.ReadingsPerChunk + 1, await db.AnonymizedReadings.CountAsync(Ct));
         Assert.Equal(1, await db.AnonymizedSeries.CountAsync(Ct));
     });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task SocketReadingsKeptForTheGatewayOwner_AreAnonymizedOnceThatOwnerIsGone(bool gatewayOwnerDeletesAccount) => RunAsync(async db =>
+    {
+        // "socket-owner" owns socket 10 directly. "gw-owner" reads it through their sensor on the device that found it.
+        SeedSensor(db, "socket-owner", "gw-owner");
+        db.SensorOwnershipPeriods.Add(Period("gw-owner", SensorOwnershipPeriod.FirstOwnerStart));
+        db.Switches.Add(new Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch", HasBeenClaimed = true });
+        db.DiscoveredDevices.Add(new DiscoveredDevice { DiscoveredBy = "gw", Target = "sock", Type = "socket", Timestamp = Day0 });
+        db.SwitchOwnershipPeriods.Add(new SwitchOwnershipPeriod { UserId = "socket-owner", SwitchId = 10, StartedAt = SwitchOwnershipPeriod.FirstOwnerStart });
+        db.SwitchData.Add(new SwitchData { SwitchId = 10, Value = "on", Timestamp = Day0.AddDays(1) });
+        await db.SaveChangesAsync(Ct);
+        var anonymizer = new AnonymizationService(db, NullLogger<AnonymizationService>.Instance);
+        var eraser = new AccountDataEraser(db, anonymizer, Mock.Of<IDeviceOwnershipService>());
+
+        await eraser.EraseAsync(await db.Users.SingleAsync(u => u.Id == "socket-owner", Ct), Ct);
+        await db.SaveChangesAsync(Ct);
+
+        Assert.Single(await db.SwitchData.WithinSwitchOwnership(db, "gw-owner").ToListAsync(Ct));
+
+        if (gatewayOwnerDeletesAccount)
+        {
+            await eraser.EraseAsync(await db.Users.SingleAsync(u => u.Id == "gw-owner", Ct), Ct);
+            await db.SaveChangesAsync(Ct);
+        }
+        else
+        {
+            (await db.SensorOwnershipPeriods.SingleAsync(Ct)).EndedAt = LongAgo;
+            await db.SaveChangesAsync(Ct);
+            await RunJobAsync(db);
+        }
+
+        Assert.Empty(await db.SwitchData.ToListAsync(Ct));
+        Assert.Empty(await db.SensorData.ToListAsync(Ct));
+        Assert.Equal(3, await db.AnonymizedReadings.CountAsync(Ct));
+    });
+
+    [Fact]
+    public Task ClaimInProgressWhenTheJobReachesThePeriod_TheJobWaitsAndKeepsTheHistory() => RunAsync(async db =>
+    {
+        SeedSensor(db, "u1");
+        db.SensorOwnershipPeriods.Add(Period("u1", SensorOwnershipPeriod.FirstOwnerStart, LongAgo));
+        await db.SaveChangesAsync(Ct);
+
+        // u1 claims the sensor again on another connection. The claim has locked the sensor but not committed yet.
+        await using var claim = ContextWith(db);
+        await using var claimTransaction = await claim.Database.BeginTransactionAsync(Ct);
+        await FirstClaim.MarkSensorAsync(claim, await claim.Sensors.SingleAsync(Ct), Ct);
+        claim.SensorOwnershipPeriods.Add(Period("u1", DateTime.UtcNow));
+        await claim.SaveChangesAsync(Ct);
+
+        await using var job = ContextWith(db);
+        var run = RunJobAsync(job);
+        await using (var watch = await OpenUnpooledAsync(db))
+        {
+            await using var waiting = new NpgsqlCommand(
+                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database()", watch);
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (!run.IsCompleted && (long)(await waiting.ExecuteScalarAsync(Ct))! == 0 && DateTime.UtcNow < deadline)
+                await Task.Delay(50, Ct);
+        }
+        await claimTransaction.CommitAsync(Ct);
+
+        Assert.Equal(0, await run);
+        Assert.Equal(2, await db.SensorData.CountAsync(Ct));
+        Assert.Equal(2, await db.SensorOwnershipPeriods.CountAsync(Ct));
+    });
+
+    [Fact]
+    public Task ClaimAfterTheListIsRead_KeepsTheHistory() => RunAsync(async db =>
+    {
+        SeedSensor(db, "u1");
+        db.SensorOwnershipPeriods.Add(Period("u1", SensorOwnershipPeriod.FirstOwnerStart, LongAgo));
+        await db.SaveChangesAsync(Ct);
+
+        // u1 claims the sensor again while the run is between reading the list and anonymizing the period.
+        await using var job = ContextWith(db, new OnFirstTransaction(async () =>
+        {
+            await using var other = ContextWith(db);
+            other.SensorOwnershipPeriods.Add(Period("u1", DateTime.UtcNow));
+            await other.SaveChangesAsync(Ct);
+        }));
+
+        Assert.Equal(0, await RunJobAsync(job));
+
+        Assert.Equal(2, await db.SensorData.CountAsync(Ct));
+        Assert.Equal(2, await db.SensorOwnershipPeriods.CountAsync(Ct));
+    });
+
+    [Fact]
+    public Task FailureAfterTheFirstChunk_MovesNothing_AndTheRerunMovesEveryReadingOnce() => RunAsync(async db =>
+    {
+        SeedSensor(db, "u1");
+        db.SensorData.AddRange(Enumerable.Range(0, AnonymizationService.ReadingsPerChunk - 1)
+            .Select(i => new SensorData { SensorId = 1, Value = "12.7", Timestamp = Day0.AddDays(10).AddMinutes(i) }));
+        db.SensorOwnershipPeriods.Add(Period("u1", SensorOwnershipPeriod.FirstOwnerStart, LongAgo));
+        await db.SaveChangesAsync(Ct);
+        var total = AnonymizationService.ReadingsPerChunk + 1;
+
+        await using (var failing = ContextWith(db, new FailSecondChunkSave()))
+            Assert.Equal(0, await RunJobAsync(failing));
+
+        Assert.Equal(total, await db.SensorData.CountAsync(Ct));
+        Assert.Equal(0, await db.AnonymizedReadings.CountAsync(Ct));
+
+        Assert.Equal(1, await RunJobAsync(db));
+
+        Assert.Empty(await db.SensorData.ToListAsync(Ct));
+        Assert.Equal(total, await db.AnonymizedReadings.CountAsync(Ct));
+        Assert.Empty(await db.SensorOwnershipPeriods.ToListAsync(Ct));
+    });
+
+    [Fact]
+    public Task RunWhileAnotherInstanceHoldsTheLock_IsSkipped() => RunAsync(async db =>
+    {
+        SeedSensor(db, "u1");
+        db.SensorOwnershipPeriods.Add(Period("u1", SensorOwnershipPeriod.FirstOwnerStart, LongAgo));
+        await db.SaveChangesAsync(Ct);
+
+        await using (var other = await OpenUnpooledAsync(db))
+        {
+            await using var command = new NpgsqlCommand($"SELECT pg_advisory_lock({UnclaimedHistoryAnonymizationService.LockKey})", other);
+            await command.ExecuteScalarAsync(Ct);
+
+            Assert.Equal(0, await RunJobAsync(db));
+            Assert.Equal(2, await db.SensorData.CountAsync(Ct));
+        }
+
+        Assert.Equal(1, await RunJobAsync(db));
+
+        // The job's connection goes back to the pool with its session, so the run has to release the lock itself.
+        // This is checked before the context uses that connection again, which would reset the session.
+        await using (var next = await OpenUnpooledAsync(db))
+        {
+            await using var tryLock = new NpgsqlCommand($"SELECT pg_try_advisory_lock({UnclaimedHistoryAnonymizationService.LockKey})", next);
+            Assert.True((bool)(await tryLock.ExecuteScalarAsync(Ct))!);
+        }
+        Assert.Empty(await db.SensorData.ToListAsync(Ct));
+    });
+
+    private static async Task<NpgsqlConnection> OpenUnpooledAsync(ApplicationDbContext db)
+    {
+        var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()) { Pooling = false }.ConnectionString);
+        await connection.OpenAsync(Ct);
+        return connection;
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public Task RemovedExactlySixMonthsAgo_Stays_ASecondMoreIsAnonymized(int extraSeconds, bool anonymized) => RunAsync(async db =>
+    {
+        var now = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+        SeedSensor(db, "u1");
+        db.SensorOwnershipPeriods.Add(Period("u1", SensorOwnershipPeriod.FirstOwnerStart,
+            now - SuspendedSensorPurgeService.Retention - TimeSpan.FromSeconds(extraSeconds)));
+        await db.SaveChangesAsync(Ct);
+
+        await RunJobAsync(db, now: now);
+
+        Assert.Equal(anonymized ? 0 : 2, await db.SensorData.CountAsync(Ct));
+    });
+
+    private sealed class OnFirstTransaction(Func<Task> action) : DbTransactionInterceptor
+    {
+        private bool _done;
+
+        public override async ValueTask<DbTransaction> TransactionStartedAsync(DbConnection connection, TransactionEndEventData eventData,
+            DbTransaction result, CancellationToken cancellationToken = default)
+        {
+            if (!_done)
+            {
+                _done = true;
+                await action();
+            }
+            return result;
+        }
+    }
+
+    // Fails the save of the second chunk of moved readings, the way a dropped connection would.
+    private sealed class FailSecondChunkSave : SaveChangesInterceptor
+    {
+        private int _chunkSaves;
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<AnonymizedReading>().Any(e => e.State == EntityState.Added) && ++_chunkSaves == 2)
+                throw new DbUpdateException("Simulated database failure");
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
 }
