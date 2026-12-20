@@ -91,6 +91,7 @@ public class SensorSharingTests : ControllerTestBase
         var period = db.SensorOwnershipPeriods.Single(p => p.UserId == "viewer" && p.SensorId == 1);
         Assert.Null(period.EndedAt);
         Assert.NotEqual(SensorOwnershipPeriod.FirstOwnerStart, period.StartedAt); // from now, not the full-history epoch
+        Assert.True(period.FromShare);
     }
 
     [Fact]

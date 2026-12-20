@@ -598,12 +598,15 @@ namespace garge_api.Controllers
             var alreadyClaimed = await _context.UserSensors.AnyAsync(us => us.UserId == userId && us.SensorId == sensor.Id);
             if (!alreadyClaimed)
             {
+                // The claimed flag and the owner's period commit together, and a claim at the same time waits on the
+                // device row until this one commits.
+                await using var claim = await _context.Database.BeginTransactionAsync();
                 _context.UserSensors.Add(new UserSensor { UserId = userId!, SensorId = sensor.Id, IsOwner = true });
 
                 // Open an ownership period that bounds which telemetry this user may read. The
                 // first-ever owner starts at the epoch sentinel (sees all history); every later
                 // (resale) owner starts now, so they never see the previous owner's readings.
-                var firstEverOwner = !await _context.SensorOwnershipPeriods.AnyAsync(p => p.SensorId == sensor.Id);
+                var firstEverOwner = await FirstClaim.MarkSensorAsync(_context, sensor);
                 _context.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod
                 {
                     UserId = userId!,
@@ -613,6 +616,7 @@ namespace garge_api.Controllers
                 });
 
                 await _context.SaveChangesAsync();
+                await claim.CommitAsync();
                 _ownership.InvalidateSensor(sensor.Id);
                 await _hub.Clients.Group(DeviceHub.UserGroup(userId!)).SendAsync("device-created", new { kind = "sensor", id = sensor.Id });
                 _logger.LogInformation("ClaimSensor assigned sensor to user {@LogData}", new { sensor.Id, CallerUserId = User.GetUserId() });
@@ -753,7 +757,7 @@ namespace garge_api.Controllers
                 setPermission: (us, p) => us.Permission = p,
                 newMembership: () => new UserSensor { UserId = target.Id, SensorId = id, IsOwner = false, Permission = dto.Permission },
                 // The recipient sees data from now on, not the owner's earlier private history.
-                newPeriod: () => new SensorOwnershipPeriod { UserId = target.Id, SensorId = id, StartedAt = DateTime.UtcNow, EndedAt = null });
+                newPeriod: () => new SensorOwnershipPeriod { UserId = target.Id, SensorId = id, StartedAt = DateTime.UtcNow, EndedAt = null, FromShare = true });
 
             if (upsert == ShareUpsertResult.AlreadyOwner)
                 return BadRequest(new { message = "That user already owns this sensor." });

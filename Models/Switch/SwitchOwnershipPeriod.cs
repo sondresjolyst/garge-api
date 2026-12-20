@@ -28,6 +28,12 @@ namespace garge_api.Models.Switch
 
         public DateTime? EndedAt { get; set; }
 
+        /// <summary>
+        /// True when a share opened this period, so the user's access came from an owner and was never their own.
+        /// Such a period never keeps an owner's readings from being anonymized, and the retention purge removes it.
+        /// </summary>
+        public bool FromShare { get; set; }
+
         [ForeignKey(nameof(UserId))]
         public User? User { get; set; }
 

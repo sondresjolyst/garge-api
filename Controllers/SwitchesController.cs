@@ -696,12 +696,15 @@ namespace garge_api.Controllers
             var alreadyClaimed = await _context.UserSwitches.AnyAsync(us => us.UserId == userId && us.SwitchId == switchEntity.Id);
             if (!alreadyClaimed)
             {
+                // The claimed flag and the owner's period commit together, and a claim at the same time waits on the
+                // device row until this one commits.
+                await using var claim = await _context.Database.BeginTransactionAsync();
                 _context.UserSwitches.Add(new UserSwitch { UserId = userId!, SwitchId = switchEntity.Id });
 
                 // Open a direct ownership period that bounds which telemetry this user may read. The
                 // first-ever owner starts at the epoch sentinel (sees all history); every later
                 // (resale) owner starts now, so they never see the previous owner's readings.
-                var firstEverOwner = !await _context.SwitchOwnershipPeriods.AnyAsync(p => p.SwitchId == switchEntity.Id);
+                var firstEverOwner = await FirstClaim.MarkSwitchAsync(_context, switchEntity);
                 _context.SwitchOwnershipPeriods.Add(new SwitchOwnershipPeriod
                 {
                     UserId = userId!,
@@ -711,6 +714,7 @@ namespace garge_api.Controllers
                 });
 
                 await _context.SaveChangesAsync();
+                await claim.CommitAsync();
                 _ownership.InvalidateSwitch(switchEntity.Id);
                 await _hub.Clients.Group(DeviceHub.UserGroup(userId!)).SendAsync("device-created", new { kind = "switch", id = switchEntity.Id });
                 _logger.LogInformation("ClaimSwitch assigned switch to user {@LogData}", new { switchEntity.Id, CallerUserId = User.GetUserId() });
@@ -780,7 +784,7 @@ namespace garge_api.Controllers
                 isOwner: us => us.IsOwner,
                 setPermission: (us, p) => us.Permission = p,
                 newMembership: () => new UserSwitch { UserId = target.Id, SwitchId = id, IsOwner = false, Permission = dto.Permission },
-                newPeriod: () => new SwitchOwnershipPeriod { UserId = target.Id, SwitchId = id, StartedAt = DateTime.UtcNow, EndedAt = null });
+                newPeriod: () => new SwitchOwnershipPeriod { UserId = target.Id, SwitchId = id, StartedAt = DateTime.UtcNow, EndedAt = null, FromShare = true });
 
             if (upsert == ShareUpsertResult.AlreadyOwner)
                 return BadRequest(new { message = "That user already owns this switch." });

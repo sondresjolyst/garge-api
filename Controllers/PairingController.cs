@@ -236,6 +236,10 @@ namespace garge_api.Controllers
 
             var result = new PairingClaimResultDto();
 
+            // The claimed flags and the owners' periods commit together, and a claim at the same time waits on the
+            // device rows until this one commits.
+            await using var claim = await _context.Database.BeginTransactionAsync();
+
             foreach (var sensor in sensors)
             {
                 // Checked first: a user may hold a shared, non-owner row on a device
@@ -259,7 +263,7 @@ namespace garge_api.Controllers
                 // Open an ownership period that bounds which telemetry this user may read. The
                 // first-ever owner starts at the epoch sentinel (sees all history); every later
                 // (resale) owner starts now, so they never see the previous owner's readings.
-                var firstEverOwner = !await _context.SensorOwnershipPeriods.AnyAsync(p => p.SensorId == sensor.Id);
+                var firstEverOwner = await FirstClaim.MarkSensorAsync(_context, sensor);
                 _context.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod
                 {
                     UserId = token.UserId,
@@ -292,7 +296,7 @@ namespace garge_api.Controllers
                 // Open a direct ownership period that bounds which telemetry this user may read. The
                 // first-ever owner starts at the epoch sentinel (sees all history); every later
                 // (resale) owner starts now, so they never see the previous owner's readings.
-                var firstEverOwner = !await _context.SwitchOwnershipPeriods.AnyAsync(p => p.SwitchId == switchEntity.Id);
+                var firstEverOwner = await FirstClaim.MarkSwitchAsync(_context, switchEntity);
                 _context.SwitchOwnershipPeriods.Add(new SwitchOwnershipPeriod
                 {
                     UserId = token.UserId,
@@ -308,6 +312,7 @@ namespace garge_api.Controllers
             token.ConsumedByParentName = parentName;
 
             await _context.SaveChangesAsync();
+            await claim.CommitAsync();
 
             foreach (var sensorId in result.ClaimedSensorIds)
             {

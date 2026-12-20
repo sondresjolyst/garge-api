@@ -238,6 +238,9 @@ public class PairingControllerTests : ControllerTestBase
         // First-ever owners see all history from the device's birth.
         Assert.Equal(SensorOwnershipPeriod.FirstOwnerStart, db.SensorOwnershipPeriods.Single().StartedAt);
         Assert.Equal(SwitchOwnershipPeriod.FirstOwnerStart, db.SwitchOwnershipPeriods.Single().StartedAt);
+        // Later claims start from their own time, also once every period is gone.
+        Assert.True(db.Sensors.Single().HasBeenClaimed);
+        Assert.True(db.Switches.Single().HasBeenClaimed);
 
         var token = db.PairingTokens.Single();
         Assert.NotNull(token.ConsumedAt);
@@ -273,7 +276,9 @@ public class PairingControllerTests : ControllerTestBase
     {
         using var db = CreateDbContext();
         db.Users.Add(MakeUser("user-1"));
-        db.Sensors.Add(MakeSensor(1));
+        var sensor = MakeSensor(1);
+        sensor.HasBeenClaimed = true;
+        db.Sensors.Add(sensor);
         // A previous, since-closed ownership stint: the new owner must not see that history.
         db.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod
         {

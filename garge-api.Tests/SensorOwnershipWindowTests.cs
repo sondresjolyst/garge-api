@@ -138,6 +138,7 @@ public class SensorOwnershipWindowTests : ControllerTestBase
         var period = Assert.Single(db.SensorOwnershipPeriods.Where(p => p.UserId == "user-A"));
         Assert.Equal(SensorOwnershipPeriod.FirstOwnerStart, period.StartedAt);
         Assert.Null(period.EndedAt);
+        Assert.True(db.Sensors.Single().HasBeenClaimed);
     }
 
     [Fact]
