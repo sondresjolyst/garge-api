@@ -59,11 +59,7 @@ namespace garge_api.Services
                 .Where(s => s.UserId == userId && (s.Status == SubscriptionStatus.Active || s.Status == SubscriptionStatus.Pending))
                 .ToListAsync(cancellationToken);
             foreach (var sub in openSubscriptions)
-            {
-                sub.Status = SubscriptionStatus.Stopped;
-                sub.UpdatedAt = now;
-                sub.AgreementStopRequestedAt = now;
-            }
+                SubscriptionAgreementStops.MarkStopped(sub, now);
 
             // Not part of the bokføringsloven invoice record, so it has no basis to outlive the account.
             user.TermsAcceptedIp = null;

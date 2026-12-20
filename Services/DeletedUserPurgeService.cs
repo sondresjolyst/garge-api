@@ -1,5 +1,6 @@
 using garge_api.Models;
 using garge_api.Models.Admin;
+using garge_api.Models.Subscription;
 using Microsoft.EntityFrameworkCore;
 using SjolystInnovation.AppKit.AdminStats;
 
@@ -85,6 +86,11 @@ namespace garge_api.Services
                     .Select(s => new { s.IsTest, s.AgreementStopRequestedAt })
                     .ToListAsync(ct);
                 if (marks.Any(m => vipps == null || vipps.IsConfigured(m.IsTest) || m.AgreementStopRequestedAt > markedSince)) continue;
+
+                // A subscription that has not ended still has an agreement to stop. The charge scheduler stops it and
+                // marks the agreement, which then holds the purge as above.
+                if (await db.Subscriptions.AnyAsync(s => s.UserId == userId
+                        && (s.Status == SubscriptionStatus.Active || s.Status == SubscriptionStatus.Pending), ct)) continue;
 
                 var orderIds = await db.Orders.Where(o => o.UserId == userId).Select(o => o.Id).ToListAsync(ct);
                 var subIds = await db.Subscriptions.Where(s => s.UserId == userId).Select(s => s.Id).ToListAsync(ct);

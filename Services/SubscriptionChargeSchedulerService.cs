@@ -53,6 +53,11 @@ namespace garge_api.Services
 
                 var email = scope.ServiceProvider.GetRequiredService<ISubscriptionEmailService>();
 
+                // A subscription still open after its account is deleted is stopped here, and its agreement is stopped
+                // below with the others.
+                foreach (var sub in await SubscriptionAgreementStops.StopOpenOfDeletedAccountsAsync(db, stoppingToken))
+                    _logger.LogWarning("ChargeScheduler: stopped subscription {SubId}, its account is deleted", sub.Id);
+
                 var stops = await SubscriptionAgreementStops.PendingAsync(db, stoppingToken);
                 foreach (var sub in stops.Where(s => !_vippsOpts.IsConfigured(s.IsTest)))
                     await AlertOnceAsync(notifier, db, $"stop-unconfigured:{sub.Id}", "A Vipps agreement cannot be stopped",
@@ -65,16 +70,7 @@ namespace garge_api.Services
                         $"Subscription #{sub.Id} is stopped, but stopping its Vipps agreement has failed since {LocalTime.Format(sub.AgreementStopRequestedAt!.Value, "yyyy-MM-dd")}. It is tried again every day. Check the log and the agreement in the Vipps portal.",
                         $"garge-stop-failing-{sub.Id}", sub.Id, stoppingToken);
 
-                var due = await db.Subscriptions
-                    .Include(s => s.Product)
-                    // Every active subscription is charged in the environment it was created in,
-                    // whatever the current test mode.
-                    .Where(s => s.Status == SubscriptionStatus.Active
-                                && s.FailedChargeAttempts < SubscriptionCharges.MaxAttempts
-                                && s.NextChargeDate != null
-                                && s.NextChargeDate <= cutoff
-                                && s.Product != null)
-                    .ToListAsync(stoppingToken);
+                var due = await DueAsync(db, cutoff, stoppingToken);
 
                 var dueIds = due.Select(s => s.Id).ToList();
                 var notices = await db.PriceChangeNotices
@@ -165,6 +161,19 @@ namespace garge_api.Services
                 _logger.LogError(ex, "ChargeScheduler: unexpected error during sweep.");
             }
         }
+
+        // Every active subscription is charged in the environment it was created in, whatever the current test mode.
+        internal static Task<List<Subscription>> DueAsync(ApplicationDbContext db, DateTime cutoff, CancellationToken ct) =>
+            db.Subscriptions
+                .Include(s => s.Product)
+                .Where(s => s.Status == SubscriptionStatus.Active
+                            && s.FailedChargeAttempts < SubscriptionCharges.MaxAttempts
+                            && s.NextChargeDate != null
+                            && s.NextChargeDate <= cutoff
+                            && s.Product != null
+                            // An account that is deleted is never charged.
+                            && !db.Users.Any(u => u.Id == s.UserId && u.IsDeleted))
+                .ToListAsync(ct);
 
         // Tells the admins, so a charge Vipps does not take is not only in the log. Each kind of failure is reported
         // once for each charge key, so a failure that keeps coming back is not reported again with every run.

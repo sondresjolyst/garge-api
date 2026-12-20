@@ -89,6 +89,35 @@ namespace garge_api.Services
             }
         }
 
+        /// <summary>
+        /// Stops a subscription here and marks its Vipps agreement to be stopped, which <see cref="StopAsync"/> then
+        /// does.
+        /// </summary>
+        public static void MarkStopped(Subscription sub, DateTime now)
+        {
+            sub.Status = SubscriptionStatus.Stopped;
+            sub.UpdatedAt = now;
+            sub.AgreementStopRequestedAt = now;
+        }
+
+        /// <summary>
+        /// Stops every subscription that has not ended whose account is deleted, and marks its agreement to be
+        /// stopped. Returns the subscriptions it stopped.
+        /// </summary>
+        public static async Task<List<Subscription>> StopOpenOfDeletedAccountsAsync(ApplicationDbContext db, CancellationToken ct)
+        {
+            var open = await db.Subscriptions
+                .Where(s => (s.Status == SubscriptionStatus.Active || s.Status == SubscriptionStatus.Pending)
+                            && db.Users.Any(u => u.Id == s.UserId && u.IsDeleted))
+                .ToListAsync(ct);
+            if (open.Count == 0) return open;
+            var now = DateTime.UtcNow;
+            foreach (var sub in open)
+                MarkStopped(sub, now);
+            await db.SaveChangesAsync(ct);
+            return open;
+        }
+
         // Stopping is idempotent in Vipps, so each try gets its own key. Vipps answers a reused key with its first
         // answer, which would repeat a refusal an earlier try got.
         internal static string StopKey(Subscription sub) => $"stop-{sub.Id}-{DateTime.UtcNow.Ticks}";

@@ -116,6 +116,25 @@ public class DeletedUserPurgeServiceTests
         Assert.Empty(db.Subscriptions);
     }
 
+    [Theory]
+    [InlineData(SubscriptionStatus.Active)]
+    [InlineData(SubscriptionStatus.Pending)]
+    public async Task Purge_OpenSubscription_HoldsTheUserUntilItIsStopped(SubscriptionStatus status)
+    {
+        using var db = NewDb();
+        AddDeletedUser(db, "u1");
+        var sub = new Subscription { UserId = "u1", ProductId = 1, VippsAgreementId = "agr-u1", Quantity = 1, Status = status };
+        db.Subscriptions.Add(sub);
+        await db.SaveChangesAsync(Ct);
+
+        Assert.Equal(0, await DeletedUserPurgeService.PurgeAsync(db, Ct));
+        Assert.Single(db.Subscriptions);
+
+        sub.Status = SubscriptionStatus.Stopped;
+        await db.SaveChangesAsync(Ct);
+        Assert.Equal(1, await DeletedUserPurgeService.PurgeAsync(db, Ct));
+    }
+
     private static VippsSettings LiveOnly() => new()
     {
         BaseUrl = "https://api.vipps.no", ClientId = "id", ClientSecret = "s", SubscriptionKey = "k", MerchantSerialNumber = "m",
