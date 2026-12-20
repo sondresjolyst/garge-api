@@ -2,6 +2,7 @@ using System.Globalization;
 using garge_api.Constants;
 using garge_api.Models;
 using garge_api.Models.Anonymized;
+using garge_api.Models.Common;
 using garge_api.Models.Sensor;
 using Microsoft.EntityFrameworkCore;
 
@@ -73,33 +74,12 @@ namespace garge_api.Services
             // Telemetry exclusive to this period: inside [start, end) and not covered by any OTHER
             // ownership period of someone who owned the sensor (an open period covers through the present).
             // Co-owned ranges stay put. A share period never protects readings, as its access came from an owner.
-            var exclusive = await _db.SensorData
+            var exclusive = _db.SensorData
                 .Where(sd => sd.SensorId == sensorId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId && !q.FromShare
-                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)))
-                .OrderBy(sd => sd.Timestamp)
-                .ToListAsync(ct);
-
-            var moved = 0;
-            if (exclusive.Count > 0)
-            {
-                var sensor = await _db.Sensors.FirstOrDefaultAsync(s => s.Id == sensorId, ct);
-                var series = new AnonymizedSeries
-                {
-                    SourceType = sensor?.Type ?? "unknown",
-                    AnonymizedAt = DateTime.UtcNow
-                };
-                _db.AnonymizedSeries.Add(series);
-                await _db.SaveChangesAsync(ct); // assigns series.Id
-
-                foreach (var sd in exclusive)
-                {
-                    if (!TryParseValue(sd.Value, out var value)) continue;
-                    _db.AnonymizedReadings.Add(new AnonymizedReading { SeriesId = series.Id, Value = value, Timestamp = sd.Timestamp });
-                    moved++;
-                }
-                _db.SensorData.RemoveRange(exclusive);
-            }
+                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
+            var sensorType = await _db.Sensors.Where(s => s.Id == sensorId).Select(s => s.Type).FirstOrDefaultAsync(ct);
+            var moved = await MoveReadingsAsync(exclusive, sensorType ?? "unknown", ct);
 
             // Derived battery data in the exclusive range is regenerable from raw voltage — drop it.
             var batteryHealth = await _db.BatteryHealthData
@@ -156,12 +136,18 @@ namespace garge_api.Services
             var start = period.StartedAt;
             var end = period.EndedAt ?? DateTime.UtcNow;
 
+            // An owner of a sensor on the device that found the switch reads its readings too, so those stay.
+            var switchEntity = await _db.Switches.Where(s => s.Id == switchId).Select(s => new { s.Name, s.Type }).FirstOrDefaultAsync(ct);
+            var switchName = switchEntity?.Name;
+            var foundBy = _db.DiscoveredDevices.Where(dd => dd.Target == switchName).Select(dd => dd.DiscoveredBy);
             var exclusive = _db.SwitchData
                 .Where(sd => sd.SwitchId == switchId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SwitchOwnershipPeriods.Any(q => q.Id != period.Id && q.SwitchId == switchId && !q.FromShare
+                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt))
+                    && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare
+                        && _db.Sensors.Any(s => s.Id == q.SensorId && foundBy.Contains(s.ParentName))
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
-            var switchType = await _db.Switches.Where(s => s.Id == switchId).Select(s => s.Type).FirstOrDefaultAsync(ct);
-            var moved = await MoveSwitchReadingsAsync(exclusive, switchType ?? SwitchTypes.Socket, ct);
+            var moved = await MoveReadingsAsync(exclusive, switchEntity?.Type ?? SwitchTypes.Socket, ct);
 
             _db.SwitchOwnershipPeriods.Remove(period);
             await _db.SaveChangesAsync(ct);
@@ -183,21 +169,21 @@ namespace garge_api.Services
                     && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare
                         && _db.Sensors.Any(s => s.Id == q.SensorId && foundBy.Contains(s.ParentName))
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
-            var moved = await MoveSwitchReadingsAsync(readings, switchEntity.Type, ct);
+            var moved = await MoveReadingsAsync(readings, switchEntity.Type, ct);
 
             _logger.LogInformation("Anonymized switch {SwitchId} window: moved {Moved} readings", switchId, moved);
             return moved;
         }
 
-        internal const int SwitchReadingsPerChunk = 5000;
+        internal const int ReadingsPerChunk = 5000;
 
         /// <summary>
-        /// Moves the switch readings the query matches into one anonymized series, a chunk at a time in
+        /// Moves the readings the query matches into one anonymized series, a chunk at a time in
         /// (Timestamp, Id) order, and saves after each chunk. Each chunk starts after the last row of the one before,
         /// so the query never reads from the start again. The series is saved with the first chunk.
         /// Returns the number of readings moved.
         /// </summary>
-        private async Task<int> MoveSwitchReadingsAsync(IQueryable<Models.Switch.SwitchData> readings, string sourceType, CancellationToken ct)
+        private async Task<int> MoveReadingsAsync<T>(IQueryable<T> readings, string sourceType, CancellationToken ct) where T : class, ITelemetryReading
         {
             AnonymizedSeries? series = null;
             var moved = 0;
@@ -208,7 +194,7 @@ namespace garge_api.Services
                 var page = lastTimestamp is { } after
                     ? readings.Where(sd => sd.Timestamp > after || (sd.Timestamp == after && sd.Id > lastId))
                     : readings;
-                var chunk = await page.OrderBy(sd => sd.Timestamp).ThenBy(sd => sd.Id).Take(SwitchReadingsPerChunk).ToListAsync(ct);
+                var chunk = await page.OrderBy(sd => sd.Timestamp).ThenBy(sd => sd.Id).Take(ReadingsPerChunk).ToListAsync(ct);
                 if (chunk.Count == 0) return moved;
 
                 if (series == null)
@@ -217,14 +203,19 @@ namespace garge_api.Services
                     _db.AnonymizedSeries.Add(series);
                 }
 
+                var copies = new List<AnonymizedReading>();
                 foreach (var sd in chunk)
                 {
                     if (!TryParseValue(sd.Value, out var value)) continue;
-                    _db.AnonymizedReadings.Add(new AnonymizedReading { Series = series, Value = value, Timestamp = sd.Timestamp });
-                    moved++;
+                    copies.Add(new AnonymizedReading { Series = series, Value = value, Timestamp = sd.Timestamp });
                 }
-                _db.SwitchData.RemoveRange(chunk);
+                _db.AnonymizedReadings.AddRange(copies);
+                _db.Set<T>().RemoveRange(chunk);
                 await _db.SaveChangesAsync(ct);
+                moved += copies.Count;
+                // The saved copies leave the tracker, so memory stays flat however many chunks a device has.
+                foreach (var copy in copies)
+                    _db.Entry(copy).State = EntityState.Detached;
                 lastTimestamp = chunk[^1].Timestamp;
                 lastId = chunk[^1].Id;
             }

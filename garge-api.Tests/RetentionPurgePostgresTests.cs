@@ -400,7 +400,7 @@ public class RetentionPurgePostgresTests : ControllerTestBase
         db.Switches.Add(new Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch" });
         var period = new SwitchOwnershipPeriod { UserId = "owner", SwitchId = 10, StartedAt = Day0 };
         db.SwitchOwnershipPeriods.Add(period);
-        var count = AnonymizationService.SwitchReadingsPerChunk + 1;
+        var count = AnonymizationService.ReadingsPerChunk + 1;
         db.SwitchData.AddRange(Enumerable.Range(0, count)
             .Select(i => new SwitchData { SwitchId = 10, Value = i % 2 == 0 ? "on" : "off", Timestamp = Day0.AddMinutes(i) }));
         await db.SaveChangesAsync(Ct);
@@ -421,9 +421,9 @@ public class RetentionPurgePostgresTests : ControllerTestBase
         var period = new SwitchOwnershipPeriod { UserId = "owner", SwitchId = 10, StartedAt = Day0 };
         db.SwitchOwnershipPeriods.Add(period);
         // The rows around the chunk boundary share one timestamp, so only the Id orders them.
-        var count = AnonymizationService.SwitchReadingsPerChunk + 10;
+        var count = AnonymizationService.ReadingsPerChunk + 10;
         db.SwitchData.AddRange(Enumerable.Range(0, count)
-            .Select(i => new SwitchData { SwitchId = 10, Value = "on", Timestamp = i < AnonymizationService.SwitchReadingsPerChunk - 5 ? Day0.AddMinutes(i) : Day0.AddDays(10) }));
+            .Select(i => new SwitchData { SwitchId = 10, Value = "on", Timestamp = i < AnonymizationService.ReadingsPerChunk - 5 ? Day0.AddMinutes(i) : Day0.AddDays(10) }));
         await db.SaveChangesAsync(Ct);
 
         var moved = await new AnonymizationService(db, NullLogger<AnonymizationService>.Instance).AnonymizeSwitchPeriodAsync(period.Id, Ct);
@@ -438,7 +438,7 @@ public class RetentionPurgePostgresTests : ControllerTestBase
     public Task AnonymizeSwitchWindow_MoreReadingsThanOneChunk_MovesThemAllIntoOneSeries() => RunAsync(async (db, _) =>
     {
         db.Switches.Add(new Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch" });
-        var count = AnonymizationService.SwitchReadingsPerChunk + 1;
+        var count = AnonymizationService.ReadingsPerChunk + 1;
         db.SwitchData.AddRange(Enumerable.Range(0, count)
             .Select(i => new SwitchData { SwitchId = 10, Value = "off", Timestamp = Day0.AddMinutes(i) }));
         await db.SaveChangesAsync(Ct);

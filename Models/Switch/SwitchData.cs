@@ -4,7 +4,7 @@ using garge_api.Models.Common;
 
 namespace garge_api.Models.Switch
 {
-    public class SwitchData : ITimestamped
+    public class SwitchData : ITelemetryReading
     {
         [Key]
         public int Id { get; set; }
