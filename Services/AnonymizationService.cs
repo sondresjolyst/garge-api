@@ -20,6 +20,13 @@ namespace garge_api.Services
 
         /// <summary>Anonymize the telemetry exclusive to a switch ownership period, then delete the period. Returns readings moved.</summary>
         Task<int> AnonymizeSwitchPeriodAsync(int periodId, CancellationToken ct = default);
+
+        /// <summary>
+        /// Anonymize a switch's telemetry inside [start, end) that no one who still owns it can read: not covered by
+        /// an ownership period of the switch, nor by one of a sensor whose device found it. Share periods do not
+        /// count. Used when the purge removes the last owner of the sensor a socket was reached through.
+        /// </summary>
+        Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, CancellationToken ct = default);
     }
 
     public class AnonymizationService : IAnonymizationService
@@ -64,10 +71,11 @@ namespace garge_api.Services
             var end = period.EndedAt ?? DateTime.UtcNow;
 
             // Telemetry exclusive to this period: inside [start, end) and not covered by any OTHER
-            // ownership period (an open period covers through the present). Co-owned ranges stay put.
+            // ownership period of someone who owned the sensor (an open period covers through the present).
+            // Co-owned ranges stay put. A share period never protects readings, as its access came from an owner.
             var exclusive = await _db.SensorData
                 .Where(sd => sd.SensorId == sensorId && sd.Timestamp >= start && sd.Timestamp < end
-                    && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId
+                    && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId && !q.FromShare
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)))
                 .OrderBy(sd => sd.Timestamp)
                 .ToListAsync(ct);
@@ -96,7 +104,7 @@ namespace garge_api.Services
             // Derived battery data in the exclusive range is regenerable from raw voltage — drop it.
             var batteryHealth = await _db.BatteryHealthData
                 .Where(b => b.SensorId == sensorId && b.Timestamp >= start && b.Timestamp < end
-                    && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId
+                    && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId && !q.FromShare
                         && b.Timestamp >= q.StartedAt && (q.EndedAt == null || b.Timestamp < q.EndedAt)))
                 .ToListAsync(ct);
             _db.BatteryHealthData.RemoveRange(batteryHealth);
@@ -105,7 +113,7 @@ namespace garge_api.Services
             var derivedEnd = end.AddDays(BatteryHealthMath.RestingWindowDays);
             var derivedRows = await _db.BatteryHealthData
                 .Where(b => b.SensorId == sensorId && b.Timestamp >= end && b.Timestamp < derivedEnd
-                    && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId
+                    && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId && !q.FromShare
                         && b.Timestamp >= q.StartedAt && (q.EndedAt == null || b.Timestamp < q.EndedAt)))
                 .ToListAsync(ct);
             foreach (var row in derivedRows)
@@ -118,14 +126,14 @@ namespace garge_api.Services
             // whole charge. A later analyzer run or admin rebuild can find a new charge in what is left.
             var chargeEvents = await _db.BatteryChargeEvents
                 .Where(e => e.SensorId == sensorId && e.StartedAt < end && e.EndedAt >= start
-                    && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId
+                    && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId && !q.FromShare
                         && e.StartedAt >= q.StartedAt && (q.EndedAt == null || e.EndedAt < q.EndedAt)))
                 .ToListAsync(ct);
             _db.BatteryChargeEvents.RemoveRange(chargeEvents);
 
             // A kept charge can hold values measured from the readings moved above.
             var otherPeriods = await _db.SensorOwnershipPeriods
-                .Where(q => q.Id != period.Id && q.SensorId == sensorId)
+                .Where(q => q.Id != period.Id && q.SensorId == sensorId && !q.FromShare)
                 .Select(q => new BatteryHealthMath.OwnershipPeriod(q.StartedAt, q.EndedAt))
                 .ToListAsync(ct);
             var keptCharges = await _db.BatteryChargeEvents.Where(e => e.SensorId == sensorId).ToListAsync(ct);
@@ -150,7 +158,7 @@ namespace garge_api.Services
 
             var exclusive = await _db.SwitchData
                 .Where(sd => sd.SwitchId == switchId && sd.Timestamp >= start && sd.Timestamp < end
-                    && !_db.SwitchOwnershipPeriods.Any(q => q.Id != period.Id && q.SwitchId == switchId
+                    && !_db.SwitchOwnershipPeriods.Any(q => q.Id != period.Id && q.SwitchId == switchId && !q.FromShare
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)))
                 .OrderBy(sd => sd.Timestamp)
                 .ToListAsync(ct);
@@ -180,6 +188,43 @@ namespace garge_api.Services
             await _db.SaveChangesAsync(ct);
 
             _logger.LogInformation("Anonymized switch period {PeriodId} (switch {SwitchId}): moved {Moved} readings", periodId, switchId, moved);
+            return moved;
+        }
+
+        public async Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, CancellationToken ct = default)
+        {
+            var switchEntity = await _db.Switches.FirstOrDefaultAsync(s => s.Id == switchId, ct);
+            if (switchEntity == null) return 0;
+
+            var foundBy = _db.DiscoveredDevices.Where(dd => dd.Target == switchEntity.Name).Select(dd => dd.DiscoveredBy);
+            var readings = await _db.SwitchData
+                .Where(sd => sd.SwitchId == switchId && sd.Timestamp >= start && sd.Timestamp < end
+                    && !_db.SwitchOwnershipPeriods.Any(q => q.SwitchId == switchId && !q.FromShare
+                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt))
+                    && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare
+                        && _db.Sensors.Any(s => s.Id == q.SensorId && foundBy.Contains(s.ParentName))
+                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)))
+                .OrderBy(sd => sd.Timestamp)
+                .ToListAsync(ct);
+
+            var moved = 0;
+            if (readings.Count > 0)
+            {
+                var series = new AnonymizedSeries { SourceType = switchEntity.Type, AnonymizedAt = DateTime.UtcNow };
+                _db.AnonymizedSeries.Add(series);
+                await _db.SaveChangesAsync(ct);
+
+                foreach (var sd in readings)
+                {
+                    if (!TryParseValue(sd.Value, out var value)) continue;
+                    _db.AnonymizedReadings.Add(new AnonymizedReading { SeriesId = series.Id, Value = value, Timestamp = sd.Timestamp });
+                    moved++;
+                }
+                _db.SwitchData.RemoveRange(readings);
+                await _db.SaveChangesAsync(ct);
+            }
+
+            _logger.LogInformation("Anonymized switch {SwitchId} window: moved {Moved} readings", switchId, moved);
             return moved;
         }
 

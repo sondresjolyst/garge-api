@@ -39,6 +39,12 @@ namespace garge_api.Models.Sensor
         /// </summary>
         public bool? SecurityCapable { get; set; }
 
+        /// <summary>
+        /// Set when someone first claims the sensor and never cleared. Only the first claim sees the history from
+        /// before it, even after the purge or a deletion removed every ownership period.
+        /// </summary>
+        public bool HasBeenClaimed { get; set; }
+
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     }
 }

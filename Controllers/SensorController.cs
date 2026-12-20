@@ -603,7 +603,8 @@ namespace garge_api.Controllers
                 // Open an ownership period that bounds which telemetry this user may read. The
                 // first-ever owner starts at the epoch sentinel (sees all history); every later
                 // (resale) owner starts now, so they never see the previous owner's readings.
-                var firstEverOwner = !await _context.SensorOwnershipPeriods.AnyAsync(p => p.SensorId == sensor.Id);
+                var firstEverOwner = !sensor.HasBeenClaimed;
+                sensor.HasBeenClaimed = true;
                 _context.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod
                 {
                     UserId = userId!,
@@ -753,7 +754,7 @@ namespace garge_api.Controllers
                 setPermission: (us, p) => us.Permission = p,
                 newMembership: () => new UserSensor { UserId = target.Id, SensorId = id, IsOwner = false, Permission = dto.Permission },
                 // The recipient sees data from now on, not the owner's earlier private history.
-                newPeriod: () => new SensorOwnershipPeriod { UserId = target.Id, SensorId = id, StartedAt = DateTime.UtcNow, EndedAt = null });
+                newPeriod: () => new SensorOwnershipPeriod { UserId = target.Id, SensorId = id, StartedAt = DateTime.UtcNow, EndedAt = null, FromShare = true });
 
             if (upsert == ShareUpsertResult.AlreadyOwner)
                 return BadRequest(new { message = "That user already owns this sensor." });

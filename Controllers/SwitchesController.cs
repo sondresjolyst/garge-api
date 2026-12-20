@@ -701,7 +701,8 @@ namespace garge_api.Controllers
                 // Open a direct ownership period that bounds which telemetry this user may read. The
                 // first-ever owner starts at the epoch sentinel (sees all history); every later
                 // (resale) owner starts now, so they never see the previous owner's readings.
-                var firstEverOwner = !await _context.SwitchOwnershipPeriods.AnyAsync(p => p.SwitchId == switchEntity.Id);
+                var firstEverOwner = !switchEntity.HasBeenClaimed;
+                switchEntity.HasBeenClaimed = true;
                 _context.SwitchOwnershipPeriods.Add(new SwitchOwnershipPeriod
                 {
                     UserId = userId!,
@@ -780,7 +781,7 @@ namespace garge_api.Controllers
                 isOwner: us => us.IsOwner,
                 setPermission: (us, p) => us.Permission = p,
                 newMembership: () => new UserSwitch { UserId = target.Id, SwitchId = id, IsOwner = false, Permission = dto.Permission },
-                newPeriod: () => new SwitchOwnershipPeriod { UserId = target.Id, SwitchId = id, StartedAt = DateTime.UtcNow, EndedAt = null });
+                newPeriod: () => new SwitchOwnershipPeriod { UserId = target.Id, SwitchId = id, StartedAt = DateTime.UtcNow, EndedAt = null, FromShare = true });
 
             if (upsert == ShareUpsertResult.AlreadyOwner)
                 return BadRequest(new { message = "That user already owns this switch." });

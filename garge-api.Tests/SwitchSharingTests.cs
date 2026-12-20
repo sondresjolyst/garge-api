@@ -73,6 +73,7 @@ public class SwitchSharingTests : ControllerTestBase
         var period = db.SwitchOwnershipPeriods.Single(p => p.UserId == "viewer" && p.SwitchId == 1);
         Assert.Null(period.EndedAt);
         Assert.NotEqual(SwitchOwnershipPeriod.FirstOwnerStart, period.StartedAt);
+        Assert.True(period.FromShare);
     }
 
     [Fact]

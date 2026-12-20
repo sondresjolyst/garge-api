@@ -36,18 +36,21 @@ namespace garge_api.Helpers
         /// <summary>
         /// Runs after the removal is saved. When an owner was removed, revokes the shares of any socket the sensor's
         /// device found that has no owner left, and saves. Then sends the device its Garge Security settings again.
+        /// Returns the ids of the sockets left with no owner.
         /// </summary>
-        public static async Task FinishRemovalAsync(ApplicationDbContext db, IDeviceOwnershipService ownership,
+        public static async Task<IReadOnlyCollection<int>> FinishRemovalAsync(ApplicationDbContext db, IDeviceOwnershipService ownership,
             ISecurityModeService security, string? parentName, bool ownerRemoved, CancellationToken ct = default)
         {
+            IReadOnlyCollection<int> orphaned = [];
             if (ownerRemoved)
             {
-                await RevokeOrphanedSwitchSharesAsync(db, ownership, parentName, ct);
+                orphaned = await RevokeOrphanedSwitchSharesAsync(db, ownership, parentName, ct);
                 await db.SaveChangesAsync(ct);
             }
 
             if (!string.IsNullOrEmpty(parentName))
                 await security.RecomputeDeviceAsync(parentName, ct);
+            return orphaned;
         }
 
         /// <summary>
@@ -55,17 +58,18 @@ namespace garge_api.Helpers
         /// now has no remaining owner (no direct owner row and no other owned sensor under the gateway).
         /// This keeps socket-share lifetime tied to ownership without tracking who created each share.
         /// </summary>
-        private static async Task RevokeOrphanedSwitchSharesAsync(ApplicationDbContext db, IDeviceOwnershipService ownership,
+        private static async Task<IReadOnlyCollection<int>> RevokeOrphanedSwitchSharesAsync(ApplicationDbContext db, IDeviceOwnershipService ownership,
             string? parentName, CancellationToken ct)
         {
-            if (string.IsNullOrEmpty(parentName)) return;
+            var orphaned = new List<int>();
+            if (string.IsNullOrEmpty(parentName)) return orphaned;
 
             var socketNames = await db.DiscoveredDevices
                 .Where(dd => dd.DiscoveredBy == parentName)
                 .Select(dd => dd.Target)
                 .Distinct()
                 .ToListAsync(ct);
-            if (socketNames.Count == 0) return;
+            if (socketNames.Count == 0) return orphaned;
 
             var switches = await db.Switches.Where(s => socketNames.Contains(s.Name)).ToListAsync(ct);
             foreach (var sw in switches)
@@ -77,6 +81,7 @@ namespace garge_api.Helpers
                     .Join(db.UserSensors.Where(us => us.IsOwner), sid => sid, us => us.SensorId, (sid, us) => us.UserId)
                     .AnyAsync(ct);
                 if (hasDirectOwner || hasIndirectOwner) continue; // Still owned, so its shares stay.
+                orphaned.Add(sw.Id);
 
                 var viewers = await db.UserSwitches
                     .Where(us => us.SwitchId == sw.Id && !us.IsOwner)
@@ -95,6 +100,7 @@ namespace garge_api.Helpers
                 }
                 ownership.InvalidateSwitch(sw.Id);
             }
+            return orphaned;
         }
     }
 }
