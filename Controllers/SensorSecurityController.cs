@@ -80,7 +80,7 @@ namespace garge_api.Controllers
         [SwaggerResponse(400, "Unsupported sensor or no charging automation.")]
         [SwaggerResponse(403, "Not the sensor owner.")]
         [SwaggerResponse(404, "Not found.")]
-        [SwaggerResponse(409, "No alert channel enabled.")]
+        [SwaggerResponse(409, "No alert channel enabled, or the sensor is turned off.")]
         public async Task<IActionResult> UpdateSecurity(int sensorId, [FromBody] UpdateSensorSecurityDto dto, CancellationToken ct = default)
         {
             var userId = User.GetUserId();
@@ -116,6 +116,12 @@ namespace garge_api.Controllers
                     {
                         code = SecurityMode.ErrorCodes.InvalidChargingThreshold,
                         message = "The charging automation's battery level is outside the range Garge Security can use. Set it to a normal battery voltage."
+                    });
+                case SecuritySetResult.SensorOff:
+                    return Conflict(new
+                    {
+                        code = SecurityMode.ErrorCodes.SensorOff,
+                        message = "Turn this sensor on before you turn on Garge Security."
                     });
                 case SecuritySetResult.NoAlertChannel:
                     return Conflict(new

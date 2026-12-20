@@ -167,7 +167,7 @@ namespace garge_api.Services
             }
         }
 
-        private async Task HandleSensorNotificationAsync(string payload, CancellationToken ct)
+        internal async Task HandleSensorNotificationAsync(string payload, CancellationToken ct)
         {
             var sensorData = JsonConvert.DeserializeObject<SensorData>(payload);
             if (sensorData == null)
@@ -196,8 +196,9 @@ namespace garge_api.Services
 
             var evt = new SensorEventDto(sensorData.Id, sensorData.SensorId, sensorData.Value, sensorData.Timestamp, summary);
 
-            var owners = await _ownership.ListSensorOwnersAsync(sensorData.SensorId, ct);
-            foreach (var userId in owners)
+            // A sensor that is off for a user sends them no live readings, as its stored readings are hidden too.
+            var readers = await _ownership.ListSensorLiveReadersAsync(sensorData.SensorId, ct);
+            foreach (var userId in readers)
             {
                 _dispatcher.EnqueueSensorForUser(userId, evt);
             }

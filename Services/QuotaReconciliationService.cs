@@ -31,7 +31,9 @@ namespace garge_api.Services
                     using var scope = _scopeFactory.CreateScope();
                     var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                     var capacity = scope.ServiceProvider.GetRequiredService<ISubscriptionCapacityService>();
-                    var suspended = await ReconcileAsync(db, capacity, stoppingToken);
+                    var rules = scope.ServiceProvider.GetRequiredService<IAutomationRuleReconciler>();
+                    var ownership = scope.ServiceProvider.GetRequiredService<IDeviceOwnershipService>();
+                    var suspended = await ReconcileAsync(db, capacity, rules, ownership, stoppingToken);
                     if (suspended > 0)
                         _logger.LogInformation("Quota reconciliation auto-suspended {Count} over-quota sensors", suspended);
                 }
@@ -49,7 +51,8 @@ namespace garge_api.Services
         /// Auto-suspends each owner's newest over-capacity sensors. Returns the number suspended.
         /// Keeps the oldest <c>capacity</c> active sensors (by claim date); suspends the rest.
         /// </summary>
-        internal static async Task<int> ReconcileAsync(ApplicationDbContext db, ISubscriptionCapacityService capacity, CancellationToken ct = default)
+        internal static async Task<int> ReconcileAsync(ApplicationDbContext db, ISubscriptionCapacityService capacity,
+            IAutomationRuleReconciler rules, IDeviceOwnershipService ownership, CancellationToken ct = default)
         {
             var ownerIds = await db.UserSensors
                 .Where(us => us.IsOwner && us.SuspendedAt == null)
@@ -75,12 +78,18 @@ namespace garge_api.Services
                 if (activeOwned.Count <= cap) continue;
 
                 // Keep the oldest `cap`; suspend the newest excess.
+                var suspendedIds = new List<int>();
                 foreach (var userSensor in activeOwned.Skip(cap))
                 {
                     userSensor.SuspendedAt = now;
+                    suspendedIds.Add(userSensor.SensorId);
                     totalSuspended++;
                 }
                 await db.SaveChangesAsync(ct);
+                // Live readings stop at once, and rules stop running while their sensors are off.
+                foreach (var sensorId in suspendedIds)
+                    ownership.InvalidateSensor(sensorId);
+                await rules.ReconcileRulesTouchingAsync(suspendedIds, ct);
             }
 
             return totalSuspended;

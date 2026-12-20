@@ -100,28 +100,19 @@ namespace garge_api.Controllers
         }
 
         /// <summary>
-        /// Returns true when the caller has this owned sensor suspended (turned off or over quota).
-        /// Suspended sensors remain visible in the list, but their dashboard and history reads are
-        /// blocked. Admins are never suspended. Export and unclaim/delete must not use this gate, as
-        /// those are GDPR rights.
+        /// Returns true when the sensor is off for the caller: the caller turned it off, it was turned off
+        /// for being over quota, or it is shared with the caller and no owner has it on. Such sensors remain
+        /// visible in the list, but their dashboard and history reads are blocked. Admins are never
+        /// suspended. Export and unclaim/delete must not use this gate, as those are GDPR rights.
         /// </summary>
         private async Task<bool> IsSensorSuspendedForCallerAsync(int sensorId, CancellationToken ct = default)
-        {
-            if (IsAdmin()) return false;
-            var userId = User.GetUserId();
-            return await _context.UserSensors.AnyAsync(us => us.UserId == userId && us.SensorId == sensorId && us.SuspendedAt != null, ct);
-        }
+            => (await CallerSuspendedSensorIdsAsync([sensorId], ct)).Count > 0;
 
-        /// <summary>Returns the subset of the given sensor ids that the caller has suspended (empty for admins).</summary>
-        private async Task<HashSet<int>> CallerSuspendedSensorIdsAsync(IEnumerable<int> sensorIds, CancellationToken ct = default)
+        /// <summary>Returns the subset of the given sensor ids that are off for the caller (empty for admins).</summary>
+        private async Task<HashSet<int>> CallerSuspendedSensorIdsAsync(IReadOnlyCollection<int> sensorIds, CancellationToken ct = default)
         {
             if (IsAdmin()) return new HashSet<int>();
-            var userId = User.GetUserId();
-            var ids = await _context.UserSensors
-                .Where(us => us.UserId == userId && us.SuspendedAt != null && sensorIds.Contains(us.SensorId))
-                .Select(us => us.SensorId)
-                .ToListAsync(ct);
-            return ids.ToHashSet();
+            return await _context.SensorsOffForUserAsync(User.GetUserId(), sensorIds, ct);
         }
 
         /// <summary>
@@ -681,99 +672,25 @@ namespace garge_api.Controllers
             _ownership.InvalidateSensor(id);
             await _context.SaveChangesAsync();
 
-            // Losing an owned sensor can leave a socket it discovered with no owner. Revoke any shares
-            // on now-ownerless sockets so that socket access never outlives ownership.
-            if (callerWasOwner)
-            {
-                await RevokeOrphanedSwitchSharesAsync(sensor.ParentName);
-                await _context.SaveChangesAsync();
-            }
-
-            await _security.RecomputeDeviceAsync(sensor.ParentName);
-            await _rules.ReconcileRulesTouchingAsync([sensor.Id], HttpContext.RequestAborted);
+            // Losing an owned sensor can leave a socket it discovered with no owner. Its shares are revoked so
+            // that socket access never outlives ownership.
+            await SensorRemoval.FinishRemovalAsync(_context, _ownership, _security, sensor.ParentName, ownerRemoved: callerWasOwner);
+            await ReconcileAfterSaveAsync(sensor.Id);
 
             _logger.LogInformation("Sensor unclaimed by user {@LogData}", new { CallerUserId = User.GetUserId(), id, CascadedViewers = callerWasOwner });
             return Ok(new { message = "Sensor removed from your account." });
         }
 
         /// <summary>
-        /// After an owned sensor is removed, revokes shares on any socket its gateway discovered that
-        /// now has no remaining owner (no direct owner row and no other owned sensor under the gateway).
-        /// This keeps socket-share lifetime tied to ownership without tracking who created each share.
+        /// Reconciles the rules touching a sensor after an access change is saved. The token is not tied to the
+        /// request, so a client that hangs up cannot skip it. Database timeouts bound the work.
         /// </summary>
-        private async Task RevokeOrphanedSwitchSharesAsync(string? parentName)
-        {
-            if (string.IsNullOrEmpty(parentName)) return;
+        private Task ReconcileAfterSaveAsync(int sensorId)
+            => _rules.ReconcileRulesTouchingAsync([sensorId], CancellationToken.None);
 
-            var socketNames = await _context.DiscoveredDevices
-                .Where(dd => dd.DiscoveredBy == parentName)
-                .Select(dd => dd.Target)
-                .Distinct()
-                .ToListAsync();
-            if (socketNames.Count == 0) return;
-
-            var switches = await _context.Switches.Where(s => socketNames.Contains(s.Name)).ToListAsync();
-            foreach (var sw in switches)
-            {
-                var hasDirectOwner = await _context.UserSwitches.AnyAsync(us => us.SwitchId == sw.Id && us.IsOwner);
-                var hasIndirectOwner = await _context.DiscoveredDevices
-                    .Where(dd => dd.Target == sw.Name)
-                    .Join(_context.Sensors, dd => dd.DiscoveredBy, s => s.ParentName, (dd, s) => s.Id)
-                    .Join(_context.UserSensors.Where(us => us.IsOwner), sid => sid, us => us.SensorId, (sid, us) => us.UserId)
-                    .AnyAsync();
-                if (hasDirectOwner || hasIndirectOwner) continue; // Still owned; keep its shares.
-
-                var viewers = await _context.UserSwitches
-                    .Where(us => us.SwitchId == sw.Id && !us.IsOwner)
-                    .ToListAsync();
-                if (viewers.Count == 0) continue;
-
-                foreach (var viewer in viewers)
-                {
-                    _context.UserSwitches.Remove(viewer);
-                    var periods = await _context.SwitchOwnershipPeriods
-                        .Where(p => p.UserId == viewer.UserId && p.SwitchId == sw.Id && p.EndedAt == null)
-                        .ToListAsync();
-                    foreach (var p in periods) p.EndedAt = DateTime.UtcNow;
-                    _context.UserSwitchCustomNames.RemoveRange(
-                        _context.UserSwitchCustomNames.Where(x => x.UserId == viewer.UserId && x.SwitchId == sw.Id));
-                }
-                _ownership.InvalidateSwitch(sw.Id);
-            }
-        }
-
-        /// <summary>
-        /// Removes one user's membership and personal rows for a sensor: the UserSensor row, any open
-        /// ownership period (closed now), and their custom name, activities, photos, and offline
-        /// notifications. Does not save changes or invalidate the cache; the caller is responsible for that.
-        /// </summary>
-        private async Task CleanUserSensorDataAsync(int sensorId, string userId)
-        {
-            var membership = await _context.UserSensors
-                .FirstOrDefaultAsync(us => us.UserId == userId && us.SensorId == sensorId);
-            if (membership != null)
-                _context.UserSensors.Remove(membership);
-
-            var openPeriods = await _context.SensorOwnershipPeriods
-                .Where(p => p.UserId == userId && p.SensorId == sensorId && p.EndedAt == null)
-                .ToListAsync();
-            foreach (var period in openPeriods)
-                period.EndedAt = DateTime.UtcNow;
-
-            var customName = await _context.UserSensorCustomNames
-                .FirstOrDefaultAsync(x => x.UserId == userId && x.SensorId == sensorId);
-            if (customName != null)
-                _context.UserSensorCustomNames.Remove(customName);
-
-            _context.UserSensorVoltageThresholds.RemoveRange(
-                _context.UserSensorVoltageThresholds.Where(x => x.UserId == userId && x.SensorId == sensorId));
-            _context.UserSensorSecurities.RemoveRange(
-                _context.UserSensorSecurities.Where(x => x.UserId == userId && x.SensorId == sensorId));
-
-            _context.SensorActivities.RemoveRange(_context.SensorActivities.Where(a => a.UserId == userId && a.SensorId == sensorId));
-            _context.SensorPhotos.RemoveRange(_context.SensorPhotos.Where(p => p.UserId == userId && p.SensorId == sensorId));
-            _context.SensorOfflineNotifications.RemoveRange(_context.SensorOfflineNotifications.Where(n => n.UserId == userId && n.SensorId == sensorId));
-        }
+        /// <summary>Removes one user's membership and personal rows for a sensor. Does not save changes or invalidate the cache.</summary>
+        private Task CleanUserSensorDataAsync(int sensorId, string userId)
+            => SensorRemoval.RemoveMemberAsync(_context, sensorId, userId);
 
         /// <summary>Returns true when the caller owns this sensor (admins included). Only owners may share or revoke.</summary>
         private async Task<bool> UserIsSensorOwnerAsync(int sensorId)
@@ -843,7 +760,7 @@ namespace garge_api.Controllers
 
             await _context.SaveChangesAsync();
             _ownership.InvalidateSensor(id);
-            await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
+            await ReconcileAfterSaveAsync(id);
             await _hub.Clients.Group(DeviceHub.UserGroup(target.Id))
                 .SendAsync("device-created", new { kind = "sensor", id });
 
@@ -870,7 +787,7 @@ namespace garge_api.Controllers
             await _context.SaveChangesAsync();
             _ownership.InvalidateSensor(id);
 
-            await _rules.ReconcileRulesTouchingAsync([id], HttpContext.RequestAborted);
+            await ReconcileAfterSaveAsync(id);
 
             _logger.LogInformation("Sensor share revoked {@LogData}", new { id, OwnerUserId = User.GetUserId(), shareUserId });
             return Ok(new { message = "Share revoked." });
@@ -896,7 +813,7 @@ namespace garge_api.Controllers
             return Ok(shares);
         }
 
-        /// <summary>Turns off an owned sensor, hiding its data and freeing its capacity slot.</summary>
+        /// <summary>Turns off an owned sensor, hiding its data, stopping its rules and freeing its capacity slot.</summary>
         [HttpPost("{id}/suspend")]
         [Authorize]
         [SwaggerOperation(Summary = "Suspend (turn off) an owned sensor.")]
@@ -915,6 +832,8 @@ namespace garge_api.Controllers
                 await _context.SaveChangesAsync();
                 _ownership.InvalidateSensor(id);
                 _logger.LogInformation("Sensor suspended by user {@LogData}", new { CallerUserId = User.GetUserId(), id });
+                // Rules stop running while the sensor is off.
+                await ReconcileAfterSaveAsync(id);
             }
             return Ok(new { message = "Sensor turned off.", suspended = true });
         }
@@ -944,6 +863,7 @@ namespace garge_api.Controllers
                 await _context.SaveChangesAsync();
                 _ownership.InvalidateSensor(id);
                 _logger.LogInformation("Sensor activated by user {@LogData}", new { CallerUserId = User.GetUserId(), id });
+                await ReconcileAfterSaveAsync(id);
             }
             return Ok(new { message = "Sensor turned on.", suspended = false });
         }

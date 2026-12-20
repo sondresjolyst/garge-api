@@ -20,7 +20,7 @@ namespace garge_api.Tests;
 /// </summary>
 public class SensorSuspensionTests : ControllerTestBase
 {
-    private SensorController CreateController(ApplicationDbContext db, string userId, bool isAdmin = false)
+    private SensorController CreateController(ApplicationDbContext db, string userId, bool isAdmin = false, IAutomationRuleReconciler? rules = null)
     {
         var ownership = new Mock<IDeviceOwnershipService>();
         ownership.Setup(o => o.CanUserAccessSensorAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -34,7 +34,7 @@ public class SensorSuspensionTests : ControllerTestBase
 
         var capacity = new SubscriptionCapacityService(db, new MemoryCache(new MemoryCacheOptions()));
         var controller = new SensorController(db, MockMapper.Object, NullLogger<SensorController>.Instance, ownership.Object, hub.Object, capacity,
-            new PermissionService(db), Mock.Of<ISecurityModeService>(), Mock.Of<IAutomationRuleReconciler>());
+            new PermissionService(db), Mock.Of<ISecurityModeService>(), rules ?? Mock.Of<IAutomationRuleReconciler>());
         controller.ControllerContext = MakeControllerContext(userId, isAdmin);
         return controller;
     }
@@ -97,10 +97,18 @@ public class SensorSuspensionTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var result = await CreateController(db, "u").SuspendSensor(1);
+        var rules = new Mock<IAutomationRuleReconciler>();
+        var controller = CreateController(db, "u", rules: rules.Object);
+        // The client hangs up. The suspend is saved, so the reconcile must still run.
+        controller.ControllerContext.HttpContext.RequestAborted = new CancellationToken(canceled: true);
+
+        var result = await controller.SuspendSensor(1);
 
         Assert.IsType<OkObjectResult>(result);
         Assert.NotNull(db.UserSensors.Single().SuspendedAt);
+        // Its rules and Garge Security stop while it is off.
+        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })),
+            It.Is<CancellationToken>(t => !t.IsCancellationRequested)), Times.Once);
     }
 
     [Fact]
@@ -120,10 +128,16 @@ public class SensorSuspensionTests : ControllerTestBase
         db.UserSensors.Add(new UserSensor { UserId = "u", SensorId = 1, IsOwner = true, SuspendedAt = DateTime.UtcNow });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var result = await CreateController(db, "u").ActivateSensor(1);
+        var rules = new Mock<IAutomationRuleReconciler>();
+        var controller = CreateController(db, "u", rules: rules.Object);
+        controller.ControllerContext.HttpContext.RequestAborted = new CancellationToken(canceled: true);
+
+        var result = await controller.ActivateSensor(1);
 
         Assert.IsType<OkObjectResult>(result);
         Assert.Null(db.UserSensors.Single().SuspendedAt);
+        rules.Verify(r => r.ReconcileRulesTouchingAsync(It.Is<IReadOnlyCollection<int>>(ids => ids.SequenceEqual(new[] { 1 })),
+            It.Is<CancellationToken>(t => !t.IsCancellationRequested)), Times.Once);
     }
 
     [Fact]
@@ -148,5 +162,62 @@ public class SensorSuspensionTests : ControllerTestBase
         db.AppSettings.Add(new AppSettings { Id = 1 });
         db.Products.Add(new Product { Id = 1, Name = "Primary", PriceInOre = 0, Interval = BillingInterval.Monthly, Type = ProductType.Primary });
         db.Subscriptions.Add(new Subscription { UserId = userId, ProductId = 1, VippsAgreementId = "a", Status = SubscriptionStatus.Active, Quantity = 1 });
+    }
+
+    // Sensor 1 is shared with "viewer" for reading. Its owners are given as (user, turned off).
+    private ApplicationDbContext SeedSharedSensor(params (string UserId, bool Off)[] owners)
+    {
+        var db = CreateDbContext();
+        db.Sensors.Add(MakeSensor(1));
+        foreach (var (userId, off) in owners)
+            db.UserSensors.Add(new UserSensor { UserId = userId, SensorId = 1, IsOwner = true, SuspendedAt = off ? DateTime.UtcNow : null });
+        db.UserSensors.Add(new UserSensor { UserId = "viewer", SensorId = 1, IsOwner = false, Permission = SharePermission.Read });
+        db.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod { UserId = "viewer", SensorId = 1, StartedAt = Epoch, EndedAt = null });
+        db.SensorData.Add(new SensorData { SensorId = 1, Value = "12.6", Timestamp = new DateTime(2021, 1, 1, 0, 0, 0, DateTimeKind.Utc) });
+        db.SaveChanges();
+        return db;
+    }
+
+    private static string Body(IActionResult result)
+    {
+        var obj = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(403, obj.StatusCode);
+        return System.Text.Json.JsonSerializer.Serialize(obj.Value);
+    }
+
+    [Fact]
+    public async Task SharedSensor_OwnerTurnsItOff_ShareeGetsTheSameLockedAnswerAsTheOwner()
+    {
+        var db = SeedSharedSensor(("owner", true));
+        var ct = TestContext.Current.CancellationToken;
+        var ownerAnswer = Body(await CreateController(db, "owner").GetSensorData(1, null, null, null, groupBy: "", ct: ct));
+
+        var viewer = CreateController(db, "viewer");
+
+        Assert.Equal(ownerAnswer, Body(await viewer.GetSensorData(1, null, null, null, groupBy: "", ct: ct)));
+        Assert.Equal(ownerAnswer, Body(await viewer.GetLatestSensorData(1, ct)));
+        Assert.Equal(0, TotalCount(await viewer.GetMultipleSensorsData(new List<int> { 1 }, null, null, null, groupBy: "", ct: ct)));
+    }
+
+    [Fact]
+    public async Task SharedSensor_OwnerTurnsItBackOn_ShareeSeesTheReadingsAgain()
+    {
+        var db = SeedSharedSensor(("owner", true));
+        db.UserSensors.Single(us => us.UserId == "owner").SuspendedAt = null;
+        db.SaveChanges();
+
+        var result = await CreateController(db, "viewer").GetMultipleSensorsData(new List<int> { 1 }, null, null, null, groupBy: "", ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, TotalCount(result));
+    }
+
+    [Fact]
+    public async Task SharedSensor_OneOfTwoOwnersHasItOn_ShareeStillSeesTheReadings()
+    {
+        var db = SeedSharedSensor(("owner", true), ("co-owner", false));
+
+        var result = await CreateController(db, "viewer").GetMultipleSensorsData(new List<int> { 1 }, null, null, null, groupBy: "", ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, TotalCount(result));
     }
 }

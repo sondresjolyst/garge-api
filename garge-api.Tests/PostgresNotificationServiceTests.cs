@@ -1,4 +1,9 @@
+using garge_api.Hubs;
+using garge_api.Models;
+using garge_api.Models.Sensor;
 using garge_api.Services;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -101,5 +106,36 @@ public class PostgresNotificationServiceTests
     {
         for (var i = 0; i < 200 && !condition(); i++) await Task.Delay(10);
         Assert.True(condition());
+    }
+
+    [Fact]
+    public async Task SensorReading_GoesLiveOnlyToUsersTheSensorIsOnFor()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var dbName = Guid.NewGuid().ToString();
+        var scopes = new ServiceCollection()
+            .AddDbContext<ApplicationDbContext>(o => o.UseInMemoryDatabase(dbName))
+            .BuildServiceProvider()
+            .GetRequiredService<IServiceScopeFactory>();
+        var groups = new List<string>();
+        var proxy = new Mock<IClientProxy>();
+        var clients = new Mock<IHubClients>();
+        clients.Setup(c => c.Group(It.IsAny<string>())).Callback<string>(groups.Add).Returns(proxy.Object);
+        var hub = new Mock<IHubContext<DeviceHub>>();
+        hub.SetupGet(h => h.Clients).Returns(clients.Object);
+        var dispatcher = new CoalescingDispatcher(hub.Object, NullLogger<CoalescingDispatcher>.Instance);
+        // "off" still has the sensor in their list, but has it turned off.
+        var ownership = new Mock<IDeviceOwnershipService>();
+        ownership.Setup(o => o.ListSensorOwnersAsync(1, It.IsAny<CancellationToken>())).ReturnsAsync(new[] { "reader", "off" });
+        ownership.Setup(o => o.ListSensorLiveReadersAsync(1, It.IsAny<CancellationToken>())).ReturnsAsync(new[] { "reader" });
+        var service = new PostgresNotificationService(scopes, NullLogger<PostgresNotificationService>.Instance,
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:DefaultConnection"] = "Host=unused" }).Build(),
+            dispatcher, ownership.Object, null!);
+
+        await service.HandleSensorNotificationAsync(
+            Newtonsoft.Json.JsonConvert.SerializeObject(new SensorData { Id = 5, SensorId = 1, Value = "12.6", Timestamp = DateTime.UtcNow }), ct);
+        await dispatcher.DrainOnceAsync(ct);
+
+        Assert.Equal(new[] { DeviceHub.UserGroup("reader") }, groups);
     }
 }
