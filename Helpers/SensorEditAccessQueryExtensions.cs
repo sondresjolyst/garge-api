@@ -31,6 +31,19 @@ namespace garge_api.Helpers
             => rows.Where(us => us.SuspendedAt == null
                 && db.UserSensors.Any(o => o.SensorId == us.SensorId && o.IsOwner && o.SuspendedAt == null));
 
+        /// <summary>
+        /// The sensors among <paramref name="sensorIds"/> that the user has a row for but that are not on for them,
+        /// so their readings stay hidden from the user. Shares come back once an owner turns the sensor on.
+        /// </summary>
+        public static async Task<HashSet<int>> SensorsOffForUserAsync(
+            this ApplicationDbContext db, string? userId, IReadOnlyCollection<int> sensorIds, CancellationToken ct = default)
+        {
+            var rows = db.UserSensors.Where(us => us.UserId == userId && sensorIds.Contains(us.SensorId));
+            var withRow = await rows.Select(us => us.SensorId).ToListAsync(ct);
+            var on = await rows.WhereSensorIsOn(db).Select(us => us.SensorId).ToListAsync(ct);
+            return withRow.Except(on).ToHashSet();
+        }
+
         /// <summary>Every user and switch pair where the user can edit a sensor whose device discovered the switch.</summary>
         public static IQueryable<SwitchEditor> SwitchEditors(this ApplicationDbContext db)
             => db.SwitchEditorsFrom(db.UserSensors.WhereCanEdit());

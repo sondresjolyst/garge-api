@@ -244,4 +244,50 @@ public class DeviceOwnershipServiceTests : ControllerTestBase
         var ownersOf99 = await svc.ListSensorOwnersAsync(99, TestContext.Current.CancellationToken);
         Assert.Empty(ownersOf99);
     }
+
+    // Sensor 10 has owner "o" and a read share for "viewer". Owner "o" has it turned off when ownerOff is set.
+    private async Task<ApplicationDbContext> SeedSharedSensorAsync(bool ownerOff, bool coOwnerOn = false)
+    {
+        var db = CreateDbContext();
+        db.Sensors.Add(new Sensor { Id = 10, Name = "voltage-1", Type = "voltage", Role = "Default", RegistrationCode = "rc", DefaultName = "Battery", ParentName = "garge_xyz" });
+        db.UserSensors.Add(new UserSensor { UserId = "o", SensorId = 10, IsOwner = true, SuspendedAt = ownerOff ? DateTime.UtcNow : null });
+        if (coOwnerOn) db.UserSensors.Add(new UserSensor { UserId = "co", SensorId = 10, IsOwner = true });
+        db.UserSensors.Add(new UserSensor { UserId = "viewer", SensorId = 10, IsOwner = false, Permission = SharePermission.Read });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        return db;
+    }
+
+    [Fact]
+    public async Task ListSensorLiveReaders_OwnerTurnedItOff_NobodyWithARowGetsLiveReadings()
+    {
+        var db = await SeedSharedSensorAsync(ownerOff: true);
+        var svc = new DeviceOwnershipService(BuildScopeFactory(db), BuildCache());
+
+        Assert.Empty(await svc.ListSensorLiveReadersAsync(10, TestContext.Current.CancellationToken));
+        // Access to the sensor itself stays, so the app shows it as off.
+        Assert.Equal(new[] { "o", "viewer" }, (await svc.ListSensorOwnersAsync(10, TestContext.Current.CancellationToken)).OrderBy(x => x));
+    }
+
+    [Fact]
+    public async Task ListSensorLiveReaders_AnotherOwnerHasItOn_ShareeAndThatOwnerGetThem()
+    {
+        var db = await SeedSharedSensorAsync(ownerOff: true, coOwnerOn: true);
+        var svc = new DeviceOwnershipService(BuildScopeFactory(db), BuildCache());
+
+        Assert.Equal(new[] { "co", "viewer" }, (await svc.ListSensorLiveReadersAsync(10, TestContext.Current.CancellationToken)).OrderBy(x => x));
+    }
+
+    [Fact]
+    public async Task ListSensorLiveReaders_AfterTheOwnerTurnsItOnAndTheSensorIsInvalidated_IncludesTheShareeAgain()
+    {
+        var db = await SeedSharedSensorAsync(ownerOff: true);
+        var svc = new DeviceOwnershipService(BuildScopeFactory(db), BuildCache());
+        Assert.Empty(await svc.ListSensorLiveReadersAsync(10, TestContext.Current.CancellationToken));
+
+        db.UserSensors.Single(us => us.UserId == "o").SuspendedAt = null;
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        svc.InvalidateSensor(10);
+
+        Assert.Equal(new[] { "o", "viewer" }, (await svc.ListSensorLiveReadersAsync(10, TestContext.Current.CancellationToken)).OrderBy(x => x));
+    }
 }

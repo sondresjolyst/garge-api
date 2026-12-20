@@ -85,7 +85,7 @@ public class AutomationRunnablePostgresTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task TurningASensorOff_StopsItsRuleAndGargeSecurity_TurningItOnBringsTheRuleBack()
+    public async Task TurningASensorOff_StopsItsRuleGargeSecurityAndShares_TurningItOnBringsThemBack()
     {
         Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "GARGE_TEST_POSTGRES is not set.");
         var ct = TestContext.Current.CancellationToken;
@@ -103,6 +103,9 @@ public class AutomationRunnablePostgresTests : ControllerTestBase
             SecurityTestData.AddChargingRule(db);
             SecurityTestData.AddOwner(db, sensorId: 1);
             SecurityTestData.AddOwner(db, sensorId: 2);
+            // A friend can read sensor 1 through a share.
+            db.Users.Add(new User { Id = "viewer", UserName = "viewer", Email = "viewer@example.com", FirstName = "Test", LastName = "User" });
+            db.UserSensors.Add(new UserSensor { UserId = "viewer", SensorId = 1, IsOwner = false, Permission = SharePermission.Read });
             db.Products.AddRange(
                 new Product { Id = 1, Name = "Primary", PriceInOre = 0, Interval = BillingInterval.Monthly, Type = ProductType.Primary },
                 new Product { Id = 2, Name = "Extra sensor", PriceInOre = 0, Interval = BillingInterval.Monthly, Type = ProductType.AddOn });
@@ -117,9 +120,11 @@ public class AutomationRunnablePostgresTests : ControllerTestBase
             var services = new ServiceCollection();
             services.AddScoped(_ => new ApplicationDbContext(options));
             services.AddScoped<ISecurityModeService>(sp => SecurityTestData.BuildService(sp.GetRequiredService<ApplicationDbContext>()).Service);
-            var reconciler = new AutomationRuleReconciler(db, services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
-                NullLogger<AutomationRuleReconciler>.Instance);
-            var sensors = CreateSensorController(db, reconciler);
+            var scopes = services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
+            var reconciler = new AutomationRuleReconciler(db, scopes, NullLogger<AutomationRuleReconciler>.Instance);
+            var ownership = new DeviceOwnershipService(scopes, new MemoryCache(new MemoryCacheOptions()));
+            var sensors = CreateSensorController(db, reconciler, ownership, SecurityTestData.Owner);
+            var viewer = CreateSensorController(db, reconciler, ownership, "viewer");
 
             async Task<int> FeedCountAsync()
             {
@@ -127,17 +132,29 @@ public class AutomationRunnablePostgresTests : ControllerTestBase
                 return Assert.IsAssignableFrom<IEnumerable<AutomationRuleDto>>(Assert.IsType<OkObjectResult>(feed.Result).Value).Count();
             }
             Task<bool> SecurityOnAsync() => db.UserSensorSecurities.AsNoTracking().Select(r => r.Enabled).SingleAsync(ct);
+            async Task<int?> ViewerReadStatusAsync()
+                => (await viewer.GetSensorData(1, null, null, null, groupBy: "", ct: ct)) switch
+                {
+                    ObjectResult o => o.StatusCode ?? 200,
+                    var other => throw new Xunit.Sdk.XunitException($"Unexpected {other}"),
+                };
 
             Assert.Equal(1, await FeedCountAsync());
+            Assert.Equal(200, await ViewerReadStatusAsync());
 
             // The rule's own sensor turned off.
             Assert.IsType<OkObjectResult>(await sensors.SuspendSensor(1));
             Assert.Equal(0, await FeedCountAsync());
             Assert.Null(await security.FindChargingRuleAsync(1, ct));
             Assert.False(await SecurityOnAsync());
+            // The friend's readings and live updates stop with it.
+            Assert.Equal(403, await ViewerReadStatusAsync());
+            Assert.Empty(await ownership.ListSensorLiveReadersAsync(1, ct));
 
             Assert.IsType<OkObjectResult>(await sensors.ActivateSensor(1));
             Assert.Equal(1, await FeedCountAsync());
+            Assert.Equal(200, await ViewerReadStatusAsync());
+            Assert.Equal(new[] { SecurityTestData.Owner, "viewer" }, (await ownership.ListSensorLiveReadersAsync(1, ct)).OrderBy(x => x));
             Assert.Equal(SecuritySetResult.Ok, await security.SetAsync(SecurityTestData.Owner, 1, true, ct));
 
             // The sensor whose device found the socket turned off.
@@ -155,13 +172,13 @@ public class AutomationRunnablePostgresTests : ControllerTestBase
         }
     }
 
-    private SensorController CreateSensorController(ApplicationDbContext db, IAutomationRuleReconciler rules)
+    private SensorController CreateSensorController(ApplicationDbContext db, IAutomationRuleReconciler rules, IDeviceOwnershipService ownership, string userId)
     {
         var hub = new Mock<IHubContext<DeviceHub>>();
-        var controller = new SensorController(db, MockMapper.Object, NullLogger<SensorController>.Instance, Mock.Of<IDeviceOwnershipService>(), hub.Object,
+        var controller = new SensorController(db, MockMapper.Object, NullLogger<SensorController>.Instance, ownership, hub.Object,
             new SubscriptionCapacityService(db, new MemoryCache(new MemoryCacheOptions())), new PermissionService(db),
             Mock.Of<ISecurityModeService>(), rules);
-        controller.ControllerContext = MakeControllerContext(SecurityTestData.Owner);
+        controller.ControllerContext = MakeControllerContext(userId);
         return controller;
     }
 }

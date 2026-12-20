@@ -49,12 +49,14 @@ namespace garge_api.Controllers
             return await _context.UserSensors.AnyAsync(us => us.UserId == userId && us.SensorId == sensorId);
         }
 
-        /// <summary>True when the caller has this owned sensor suspended (turned off / over quota). Admins are never suspended.</summary>
+        /// <summary>
+        /// True when the sensor is off for the caller: turned off by the caller or for being over quota, or shared
+        /// with the caller while no owner has it on. Admins are never suspended.
+        /// </summary>
         private async Task<bool> IsSensorSuspendedForCallerAsync(int sensorId)
         {
             if (IsAdmin()) return false;
-            var userId = User.GetUserId();
-            return await _context.UserSensors.AnyAsync(us => us.UserId == userId && us.SensorId == sensorId && us.SuspendedAt != null);
+            return (await _context.SensorsOffForUserAsync(User.GetUserId(), [sensorId])).Count > 0;
         }
 
         /// <summary>

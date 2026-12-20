@@ -1,3 +1,4 @@
+using garge_api.Helpers;
 using garge_api.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
@@ -18,6 +19,11 @@ namespace garge_api.Services
     {
         Task<IReadOnlyCollection<string>> ListSwitchOwnersAsync(int switchId, CancellationToken ct = default);
         Task<IReadOnlyCollection<string>> ListSensorOwnersAsync(int sensorId, CancellationToken ct = default);
+
+        /// <summary>
+        /// The users who get the sensor's live readings: those with a row the sensor is on for, and the admins.
+        /// </summary>
+        Task<IReadOnlyCollection<string>> ListSensorLiveReadersAsync(int sensorId, CancellationToken ct = default);
         Task<bool> CanUserAccessSwitchAsync(string userId, int switchId, CancellationToken ct = default);
         Task<bool> CanUserAccessSensorAsync(string userId, int sensorId, CancellationToken ct = default);
         void InvalidateSwitch(int switchId);
@@ -39,6 +45,7 @@ namespace garge_api.Services
 
         private static string SwitchOwnersKey(int switchId) => $"switch-owners:{switchId}";
         private static string SensorOwnersKey(int sensorId) => $"sensor-owners:{sensorId}";
+        private static string SensorLiveReadersKey(int sensorId) => $"sensor-live-readers:{sensorId}";
 
         public Task<IReadOnlyCollection<string>> ListSwitchOwnersAsync(int switchId, CancellationToken ct = default) =>
             _cache.GetOrCreateAsync(SwitchOwnersKey(switchId), async entry =>
@@ -51,7 +58,14 @@ namespace garge_api.Services
             _cache.GetOrCreateAsync(SensorOwnersKey(sensorId), async entry =>
             {
                 entry.AbsoluteExpirationRelativeToNow = OwnershipCacheTtl;
-                return await LoadSensorOwnersAsync(sensorId, ct);
+                return await LoadSensorUsersAsync(sensorId, sensorOn: false, ct);
+            })!;
+
+        public Task<IReadOnlyCollection<string>> ListSensorLiveReadersAsync(int sensorId, CancellationToken ct = default) =>
+            _cache.GetOrCreateAsync(SensorLiveReadersKey(sensorId), async entry =>
+            {
+                entry.AbsoluteExpirationRelativeToNow = OwnershipCacheTtl;
+                return await LoadSensorUsersAsync(sensorId, sensorOn: true, ct);
             })!;
 
         public async Task<bool> CanUserAccessSwitchAsync(string userId, int switchId, CancellationToken ct = default)
@@ -67,7 +81,11 @@ namespace garge_api.Services
         }
 
         public void InvalidateSwitch(int switchId) => _cache.Remove(SwitchOwnersKey(switchId));
-        public void InvalidateSensor(int sensorId) => _cache.Remove(SensorOwnersKey(sensorId));
+        public void InvalidateSensor(int sensorId)
+        {
+            _cache.Remove(SensorOwnersKey(sensorId));
+            _cache.Remove(SensorLiveReadersKey(sensorId));
+        }
 
         private async Task<IReadOnlyCollection<string>> LoadSwitchOwnersAsync(int switchId, CancellationToken ct)
         {
@@ -103,13 +121,14 @@ namespace garge_api.Services
             return directOwners.Concat(indirectOwners).Concat(admins).Distinct().ToList();
         }
 
-        private async Task<IReadOnlyCollection<string>> LoadSensorOwnersAsync(int sensorId, CancellationToken ct)
+        private async Task<IReadOnlyCollection<string>> LoadSensorUsersAsync(int sensorId, bool sensorOn, CancellationToken ct)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
-            var directOwners = await db.UserSensors
-                .Where(us => us.SensorId == sensorId)
+            var rows = db.UserSensors.Where(us => us.SensorId == sensorId);
+            if (sensorOn) rows = rows.WhereSensorIsOn(db);
+            var users = await rows
                 .Select(us => us.UserId)
                 .Distinct()
                 .ToListAsync(ct);
@@ -117,7 +136,7 @@ namespace garge_api.Services
             // Same admin bypass as switches: admin / SensorAdmin see every sensor.
             var admins = await GetUserIdsInRolesAsync(db, new[] { "Admin", "SensorAdmin" }, ct);
 
-            return directOwners.Concat(admins).Distinct().ToList();
+            return users.Concat(admins).Distinct().ToList();
         }
 
         private static async Task<List<string>> GetUserIdsInRolesAsync(ApplicationDbContext db, string[] roleNames, CancellationToken ct)

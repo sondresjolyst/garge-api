@@ -156,4 +156,61 @@ public class SensorSuspensionTests : ControllerTestBase
         db.Products.Add(new Product { Id = 1, Name = "Primary", PriceInOre = 0, Interval = BillingInterval.Monthly, Type = ProductType.Primary });
         db.Subscriptions.Add(new Subscription { UserId = userId, ProductId = 1, VippsAgreementId = "a", Status = SubscriptionStatus.Active, Quantity = 1 });
     }
+
+    // Sensor 1 is shared with "viewer" for reading. Its owners are given as (user, turned off).
+    private ApplicationDbContext SeedSharedSensor(params (string UserId, bool Off)[] owners)
+    {
+        var db = CreateDbContext();
+        db.Sensors.Add(MakeSensor(1));
+        foreach (var (userId, off) in owners)
+            db.UserSensors.Add(new UserSensor { UserId = userId, SensorId = 1, IsOwner = true, SuspendedAt = off ? DateTime.UtcNow : null });
+        db.UserSensors.Add(new UserSensor { UserId = "viewer", SensorId = 1, IsOwner = false, Permission = SharePermission.Read });
+        db.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod { UserId = "viewer", SensorId = 1, StartedAt = Epoch, EndedAt = null });
+        db.SensorData.Add(new SensorData { SensorId = 1, Value = "12.6", Timestamp = new DateTime(2021, 1, 1, 0, 0, 0, DateTimeKind.Utc) });
+        db.SaveChanges();
+        return db;
+    }
+
+    private static string Body(IActionResult result)
+    {
+        var obj = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(403, obj.StatusCode);
+        return System.Text.Json.JsonSerializer.Serialize(obj.Value);
+    }
+
+    [Fact]
+    public async Task SharedSensor_OwnerTurnsItOff_ShareeGetsTheSameLockedAnswerAsTheOwner()
+    {
+        var db = SeedSharedSensor(("owner", true));
+        var ct = TestContext.Current.CancellationToken;
+        var ownerAnswer = Body(await CreateController(db, "owner").GetSensorData(1, null, null, null, groupBy: "", ct: ct));
+
+        var viewer = CreateController(db, "viewer");
+
+        Assert.Equal(ownerAnswer, Body(await viewer.GetSensorData(1, null, null, null, groupBy: "", ct: ct)));
+        Assert.Equal(ownerAnswer, Body(await viewer.GetLatestSensorData(1, ct)));
+        Assert.Equal(0, TotalCount(await viewer.GetMultipleSensorsData(new List<int> { 1 }, null, null, null, groupBy: "", ct: ct)));
+    }
+
+    [Fact]
+    public async Task SharedSensor_OwnerTurnsItBackOn_ShareeSeesTheReadingsAgain()
+    {
+        var db = SeedSharedSensor(("owner", true));
+        db.UserSensors.Single(us => us.UserId == "owner").SuspendedAt = null;
+        db.SaveChanges();
+
+        var result = await CreateController(db, "viewer").GetMultipleSensorsData(new List<int> { 1 }, null, null, null, groupBy: "", ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, TotalCount(result));
+    }
+
+    [Fact]
+    public async Task SharedSensor_OneOfTwoOwnersHasItOn_ShareeStillSeesTheReadings()
+    {
+        var db = SeedSharedSensor(("owner", true), ("co-owner", false));
+
+        var result = await CreateController(db, "viewer").GetMultipleSensorsData(new List<int> { 1 }, null, null, null, groupBy: "", ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, TotalCount(result));
+    }
 }

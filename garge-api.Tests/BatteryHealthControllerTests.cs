@@ -193,4 +193,27 @@ public class BatteryHealthControllerTests : ControllerTestBase
         // The rest is long enough and flat.
         Assert.Equal(0f, dto.SelfDischargePctPerWeek);
     }
+
+    [Fact]
+    public async Task SharedSensor_OwnerTurnsItOff_ShareeIsLockedOutUntilItIsOnAgain()
+    {
+        var h = new BatteryHealthAnalyzerServiceTests.Harness(BatteryTrace.T0);
+        await h.Seed(Array.Empty<garge_api.Helpers.BatteryHealthMath.VoltageSample>());
+        await h.WithDb(async db =>
+        {
+            db.UserSensors.Add(new UserSensor { UserId = "owner", SensorId = SensorId, IsOwner = true, SuspendedAt = DateTime.UtcNow });
+            db.UserSensors.Add(new UserSensor { UserId = "viewer", SensorId = SensorId, IsOwner = false, Permission = SharePermission.Read });
+            return await db.SaveChangesAsync(Ct);
+        });
+
+        await h.WithDb<object?>(async db =>
+        {
+            Assert.Equal(403, Assert.IsType<ObjectResult>(await Controller(db, h, "viewer", isAdmin: false).GetLatestBatteryHealth("garge_volt")).StatusCode);
+            Assert.Equal(403, Assert.IsType<ObjectResult>(await Controller(db, h, "viewer", isAdmin: false).GetChargeEvents("garge_volt", null)).StatusCode);
+            (await db.UserSensors.SingleAsync(us => us.UserId == "owner", Ct)).SuspendedAt = null;
+            await db.SaveChangesAsync(Ct);
+            Assert.IsType<OkObjectResult>(await Controller(db, h, "viewer", isAdmin: false).GetLatestBatteryHealth("garge_volt"));
+            return null;
+        });
+    }
 }

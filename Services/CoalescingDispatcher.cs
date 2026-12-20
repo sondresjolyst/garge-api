@@ -81,7 +81,7 @@ namespace garge_api.Services
             }
         }
 
-        private async Task DrainOnceAsync(CancellationToken ct)
+        internal async Task DrainOnceAsync(CancellationToken ct)
         {
             foreach (var (group, bucket) in _pending.ToArray())
             {

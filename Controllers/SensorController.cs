@@ -100,28 +100,19 @@ namespace garge_api.Controllers
         }
 
         /// <summary>
-        /// Returns true when the caller has this owned sensor suspended (turned off or over quota).
-        /// Suspended sensors remain visible in the list, but their dashboard and history reads are
-        /// blocked. Admins are never suspended. Export and unclaim/delete must not use this gate, as
-        /// those are GDPR rights.
+        /// Returns true when the sensor is off for the caller: the caller turned it off, it was turned off
+        /// for being over quota, or it is shared with the caller and no owner has it on. Such sensors remain
+        /// visible in the list, but their dashboard and history reads are blocked. Admins are never
+        /// suspended. Export and unclaim/delete must not use this gate, as those are GDPR rights.
         /// </summary>
         private async Task<bool> IsSensorSuspendedForCallerAsync(int sensorId, CancellationToken ct = default)
-        {
-            if (IsAdmin()) return false;
-            var userId = User.GetUserId();
-            return await _context.UserSensors.AnyAsync(us => us.UserId == userId && us.SensorId == sensorId && us.SuspendedAt != null, ct);
-        }
+            => (await CallerSuspendedSensorIdsAsync([sensorId], ct)).Count > 0;
 
-        /// <summary>Returns the subset of the given sensor ids that the caller has suspended (empty for admins).</summary>
-        private async Task<HashSet<int>> CallerSuspendedSensorIdsAsync(IEnumerable<int> sensorIds, CancellationToken ct = default)
+        /// <summary>Returns the subset of the given sensor ids that are off for the caller (empty for admins).</summary>
+        private async Task<HashSet<int>> CallerSuspendedSensorIdsAsync(IReadOnlyCollection<int> sensorIds, CancellationToken ct = default)
         {
             if (IsAdmin()) return new HashSet<int>();
-            var userId = User.GetUserId();
-            var ids = await _context.UserSensors
-                .Where(us => us.UserId == userId && us.SuspendedAt != null && sensorIds.Contains(us.SensorId))
-                .Select(us => us.SensorId)
-                .ToListAsync(ct);
-            return ids.ToHashSet();
+            return await _context.SensorsOffForUserAsync(User.GetUserId(), sensorIds, ct);
         }
 
         /// <summary>
