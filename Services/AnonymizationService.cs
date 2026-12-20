@@ -1,5 +1,6 @@
 using System.Globalization;
 using garge_api.Constants;
+using garge_api.Helpers;
 using garge_api.Models;
 using garge_api.Models.Anonymized;
 using garge_api.Models.Common;
@@ -124,25 +125,20 @@ namespace garge_api.Services
             foreach (var charge in keptCharges.Except(chargeEvents))
                 ClearValuesFromErasedReadings(charge, start, end, otherPeriods);
 
-            // The owner read the switches the device found through this period, so their readings from it lose that
+            // The owner read every switch the gateway has discovered through this period, so those readings lose that
             // cover. Readings a switch owner or another sensor owner can still read stay. This runs before the period
             // goes, so a failure here leaves the period for the next run to finish.
             var parentName = sensor?.ParentName;
             if (!string.IsNullOrEmpty(parentName))
             {
+                // A claim on the gateway locks the same rows before it adds its period, so inside a transaction it
+                // waits for this or is seen here.
+                await DeviceRowLocks.LockGatewayAsync(_db, parentName, ct);
                 var foundSwitchIds = await _db.Switches
                     .Where(sw => _db.DiscoveredDevices.Any(dd => dd.DiscoveredBy == parentName && dd.Target == sw.Name))
                     .OrderBy(sw => sw.Id)
                     .Select(sw => sw.Id)
                     .ToListAsync(ct);
-                // A claim locks its switch row before it adds its period, so inside a transaction it waits for this
-                // or is seen here. Rows are locked in id order so two runs never wait on each other.
-                if (foundSwitchIds.Count > 0 && _db.Database.IsRelational())
-                {
-                    var ids = foundSwitchIds.ToArray();
-                    await _db.Database.ExecuteSqlAsync(
-                        $"SELECT 1 FROM \"Switches\" WHERE \"Id\" = ANY({ids}) ORDER BY \"Id\" FOR NO KEY UPDATE", ct);
-                }
                 foreach (var switchId in foundSwitchIds)
                     await AnonymizeSwitchWindowAsync(switchId, start, end, period.Id, ct);
             }

@@ -1,7 +1,9 @@
+using garge_api.Helpers;
 using garge_api.Models;
 using garge_api.Models.Sensor;
 using garge_api.Models.Switch;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace garge_api.Services
 {
@@ -69,28 +71,34 @@ namespace garge_api.Services
             if (!db.Database.IsNpgsql())
                 return await AnonymizeExpiredAsync(db, anonymizer, logger, retention, now, ct);
 
-            // A session lock lives on one connection, so the connection stays open for the whole run.
-            await db.Database.OpenConnectionAsync(ct);
-            try
+            // The lock lives on a connection of its own outside the pool, so closing it always ends the session and
+            // frees the lock, even when the unlock fails.
+            var lockConnectionString = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()) { Pooling = false }.ConnectionString;
+            await using var lockConnection = new NpgsqlConnection(lockConnectionString);
+            await lockConnection.OpenAsync(ct);
+            await using (var tryLock = new NpgsqlCommand($"SELECT pg_try_advisory_lock({LockKey})", lockConnection))
             {
-                var acquired = await db.Database.SqlQuery<bool>($"SELECT pg_try_advisory_lock({LockKey}) AS \"Value\"").SingleAsync(ct);
-                if (!acquired)
+                if (!(bool)(await tryLock.ExecuteScalarAsync(ct))!)
                 {
                     logger.LogInformation("Skipped anonymizing the history of removed devices, another instance is running it");
                     return 0;
                 }
-                try
-                {
-                    return await AnonymizeExpiredAsync(db, anonymizer, logger, retention, now, ct);
-                }
-                finally
-                {
-                    await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_unlock({LockKey})", CancellationToken.None);
-                }
+            }
+            try
+            {
+                return await AnonymizeExpiredAsync(db, anonymizer, logger, retention, now, ct);
             }
             finally
             {
-                await db.Database.CloseConnectionAsync();
+                try
+                {
+                    await using var unlock = new NpgsqlCommand($"SELECT pg_advisory_unlock({LockKey})", lockConnection);
+                    await unlock.ExecuteScalarAsync(CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Releasing the anonymization lock failed, closing its connection frees it");
+                }
             }
         }
 
@@ -132,8 +140,9 @@ namespace garge_api.Services
                 if (await AnonymizeIfStillDueAsync(db, logger, "sensor", periodId,
                         async () =>
                         {
-                            var sensorId = await db.SensorOwnershipPeriods.Where(p => p.Id == periodId).Select(p => (int?)p.SensorId).FirstOrDefaultAsync(ct);
-                            await db.Database.ExecuteSqlAsync($"SELECT 1 FROM \"Sensors\" WHERE \"Id\" = {sensorId} FOR NO KEY UPDATE", ct);
+                            var parentName = await db.SensorOwnershipPeriods.Where(p => p.Id == periodId)
+                                .Select(p => p.Sensor!.ParentName).FirstOrDefaultAsync(ct);
+                            await DeviceRowLocks.LockGatewayAsync(db, parentName, ct);
                         },
                         () => DueSensorPeriods(db, cutoff).AnyAsync(p => p.Id == periodId, ct),
                         () => anonymizer.AnonymizeSensorPeriodAsync(periodId, ct), ct))
@@ -171,8 +180,8 @@ namespace garge_api.Services
         }
 
         /// <summary>
-        /// Locks the device row, checks the keep rule again and anonymizes the period in one transaction. A claim locks
-        /// the same row before it adds its period, so it either waits for this or is seen by the check. A failure
+        /// Locks the device rows, checks the keep rule again and anonymizes the period in one transaction. A claim locks
+        /// the same rows before it adds its period, so it either waits for this or is seen by the check. A failure
         /// leaves nothing half moved. One failing period does not stop the run.
         /// </summary>
         private static async Task<bool> AnonymizeIfStillDueAsync(ApplicationDbContext db, ILogger logger, string kind, int periodId,
