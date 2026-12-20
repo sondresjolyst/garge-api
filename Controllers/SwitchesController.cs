@@ -696,6 +696,9 @@ namespace garge_api.Controllers
             var alreadyClaimed = await _context.UserSwitches.AnyAsync(us => us.UserId == userId && us.SwitchId == switchEntity.Id);
             if (!alreadyClaimed)
             {
+                // The claimed flag and the owner's period commit together, and a claim at the same time waits on the
+                // device row until this one commits.
+                await using var claim = await _context.Database.BeginTransactionAsync();
                 _context.UserSwitches.Add(new UserSwitch { UserId = userId!, SwitchId = switchEntity.Id });
 
                 // Open a direct ownership period that bounds which telemetry this user may read. The
@@ -711,6 +714,7 @@ namespace garge_api.Controllers
                 });
 
                 await _context.SaveChangesAsync();
+                await claim.CommitAsync();
                 _ownership.InvalidateSwitch(switchEntity.Id);
                 await _hub.Clients.Group(DeviceHub.UserGroup(userId!)).SendAsync("device-created", new { kind = "switch", id = switchEntity.Id });
                 _logger.LogInformation("ClaimSwitch assigned switch to user {@LogData}", new { switchEntity.Id, CallerUserId = User.GetUserId() });

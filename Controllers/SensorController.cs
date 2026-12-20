@@ -598,6 +598,9 @@ namespace garge_api.Controllers
             var alreadyClaimed = await _context.UserSensors.AnyAsync(us => us.UserId == userId && us.SensorId == sensor.Id);
             if (!alreadyClaimed)
             {
+                // The claimed flag and the owner's period commit together, and a claim at the same time waits on the
+                // device row until this one commits.
+                await using var claim = await _context.Database.BeginTransactionAsync();
                 _context.UserSensors.Add(new UserSensor { UserId = userId!, SensorId = sensor.Id, IsOwner = true });
 
                 // Open an ownership period that bounds which telemetry this user may read. The
@@ -613,6 +616,7 @@ namespace garge_api.Controllers
                 });
 
                 await _context.SaveChangesAsync();
+                await claim.CommitAsync();
                 _ownership.InvalidateSensor(sensor.Id);
                 await _hub.Clients.Group(DeviceHub.UserGroup(userId!)).SendAsync("device-created", new { kind = "sensor", id = sensor.Id });
                 _logger.LogInformation("ClaimSensor assigned sensor to user {@LogData}", new { sensor.Id, CallerUserId = User.GetUserId() });

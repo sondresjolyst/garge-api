@@ -236,6 +236,10 @@ namespace garge_api.Controllers
 
             var result = new PairingClaimResultDto();
 
+            // The claimed flags and the owners' periods commit together, and a claim at the same time waits on the
+            // device rows until this one commits.
+            await using var claim = await _context.Database.BeginTransactionAsync();
+
             foreach (var sensor in sensors)
             {
                 // Checked first: a user may hold a shared, non-owner row on a device
@@ -308,6 +312,7 @@ namespace garge_api.Controllers
             token.ConsumedByParentName = parentName;
 
             await _context.SaveChangesAsync();
+            await claim.CommitAsync();
 
             foreach (var sensorId in result.ClaimedSensorIds)
             {

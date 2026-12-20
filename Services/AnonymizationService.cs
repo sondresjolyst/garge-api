@@ -192,34 +192,41 @@ namespace garge_api.Services
         internal const int SwitchReadingsPerChunk = 5000;
 
         /// <summary>
-        /// Moves the switch readings the query matches into one anonymized series, a chunk at a time in timestamp
-        /// order, and saves after each chunk. Moved rows leave the query, so each chunk reads the next ones.
+        /// Moves the switch readings the query matches into one anonymized series, a chunk at a time in
+        /// (Timestamp, Id) order, and saves after each chunk. Each chunk starts after the last row of the one before,
+        /// so the query never reads from the start again. The series is saved with the first chunk.
         /// Returns the number of readings moved.
         /// </summary>
         private async Task<int> MoveSwitchReadingsAsync(IQueryable<Models.Switch.SwitchData> readings, string sourceType, CancellationToken ct)
         {
             AnonymizedSeries? series = null;
             var moved = 0;
+            DateTime? lastTimestamp = null;
+            var lastId = 0;
             while (true)
             {
-                var chunk = await readings.OrderBy(sd => sd.Timestamp).ThenBy(sd => sd.Id).Take(SwitchReadingsPerChunk).ToListAsync(ct);
+                var page = lastTimestamp is { } after
+                    ? readings.Where(sd => sd.Timestamp > after || (sd.Timestamp == after && sd.Id > lastId))
+                    : readings;
+                var chunk = await page.OrderBy(sd => sd.Timestamp).ThenBy(sd => sd.Id).Take(SwitchReadingsPerChunk).ToListAsync(ct);
                 if (chunk.Count == 0) return moved;
 
                 if (series == null)
                 {
                     series = new AnonymizedSeries { SourceType = sourceType, AnonymizedAt = DateTime.UtcNow };
                     _db.AnonymizedSeries.Add(series);
-                    await _db.SaveChangesAsync(ct);
                 }
 
                 foreach (var sd in chunk)
                 {
                     if (!TryParseValue(sd.Value, out var value)) continue;
-                    _db.AnonymizedReadings.Add(new AnonymizedReading { SeriesId = series.Id, Value = value, Timestamp = sd.Timestamp });
+                    _db.AnonymizedReadings.Add(new AnonymizedReading { Series = series, Value = value, Timestamp = sd.Timestamp });
                     moved++;
                 }
                 _db.SwitchData.RemoveRange(chunk);
                 await _db.SaveChangesAsync(ct);
+                lastTimestamp = chunk[^1].Timestamp;
+                lastId = chunk[^1].Id;
             }
         }
 
