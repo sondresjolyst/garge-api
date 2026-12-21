@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.24.0](https://github.com/sondresjolyst/garge-api/compare/v2.23.3...v2.24.0) (2026-12-21)
+
+
+### Features
+
+* **automation:** stop rules on suspended sensors ([#600](https://github.com/sondresjolyst/garge-api/issues/600)) ([07c65ca](https://github.com/sondresjolyst/garge-api/commit/07c65ca410392f828c0eccc0ea8a9c6ce89893b4))
+* **sensors:** anonymize history six months after a device is removed ([#605](https://github.com/sondresjolyst/garge-api/issues/605)) ([54e16b3](https://github.com/sondresjolyst/garge-api/commit/54e16b3eadce1494b3cf9a2bdc1b913cb39b5e3f))
+
+
+### Bug Fixes
+
+* **accounts:** remove shares when account deletion removes the last owner ([#608](https://github.com/sondresjolyst/garge-api/issues/608)) ([c483e31](https://github.com/sondresjolyst/garge-api/commit/c483e310915dd9698aa0d985b7c27ddea249a367)), closes [#604](https://github.com/sondresjolyst/garge-api/issues/604)
+* **automation:** require edit access to both ends of a rule ([#597](https://github.com/sondresjolyst/garge-api/issues/597)) ([de387df](https://github.com/sondresjolyst/garge-api/commit/de387dfa8a0bcb5f59be22a9e0175cb537ac7e0e)), closes [#562](https://github.com/sondresjolyst/garge-api/issues/562)
+* **db:** declare the switches name index in the model ([#607](https://github.com/sondresjolyst/garge-api/issues/607)) ([1c2b2fc](https://github.com/sondresjolyst/garge-api/commit/1c2b2fcba37c0ec25000bf6383a0ce6081720e4d)), closes [#598](https://github.com/sondresjolyst/garge-api/issues/598)
+* **sensors:** anonymize shared windows in the retention purge ([#602](https://github.com/sondresjolyst/garge-api/issues/602)) ([340ec13](https://github.com/sondresjolyst/garge-api/commit/340ec13306e034e53385373ace0e989194b3e50b))
+* **subscriptions:** stop subscriptions of deleted accounts ([#596](https://github.com/sondresjolyst/garge-api/issues/596)) ([927d49d](https://github.com/sondresjolyst/garge-api/commit/927d49dbd93a6f8e76d73b4d69ade348a56ed2b3)), closes [#539](https://github.com/sondresjolyst/garge-api/issues/539)
+
+
+### Dependencies
+
+* **docker:** update mcr.microsoft.com/dotnet/aspnet from ec42ae2 to 5cc5fe8 ([bf255da](https://github.com/sondresjolyst/garge-api/commit/bf255dab980efd9831709892c38d8ed4ea17b2cb))
+* **docker:** update mcr.microsoft.com/dotnet/sdk from 6a14ece to 2a66030 ([bf255da](https://github.com/sondresjolyst/garge-api/commit/bf255dab980efd9831709892c38d8ed4ea17b2cb))
+* **nuget:** update Microsoft.NET.Test.Sdk from 18.12.0 to 18.13.0 ([78afe6e](https://github.com/sondresjolyst/garge-api/commit/78afe6e94eb481e5b776bed83c8ea7609706053b))
+
 ## [2.23.3](https://github.com/sondresjolyst/garge-api/compare/v2.23.2...v2.23.3) (2026-12-13)
 
 
