@@ -2126,6 +2126,10 @@ namespace garge_api.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("Name")
+                        .IsUnique()
+                        .HasDatabaseName("IX_Switches_Name");
+
                     b.ToTable("Switches");
                 });
 

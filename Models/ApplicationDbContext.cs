@@ -125,6 +125,11 @@ namespace garge_api.Models
             modelBuilder.Entity<BatteryHealth>()
                 .HasIndex(bh => bh.Timestamp);
 
+            modelBuilder.Entity<Switch.Switch>()
+                .HasIndex(s => s.Name)
+                .IsUnique()
+                .HasDatabaseName("IX_Switches_Name");
+
             modelBuilder.Entity<SwitchData>()
                 .ToTable("SwitchData");
 
