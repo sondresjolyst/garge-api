@@ -54,7 +54,8 @@ public class AccountShareRemovalPostgresTests
                 Assert.True(await IsLockedAsync(other, "Sensors", 2));
                 Assert.True(await IsLockedAsync(other, "Switches", 11));
                 Assert.True(await IsLockedAsync(other, "Switches", 13));
-                Assert.False(await IsLockedAsync(other, "Sensors", 3));
+                // user-1's share period of sensor 3 is anonymized later in the deletion, which locks its device too.
+                Assert.True(await IsLockedAsync(other, "Sensors", 3));
                 Assert.False(await IsLockedAsync(other, "Sensors", 5));
             }
         }

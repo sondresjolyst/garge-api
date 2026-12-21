@@ -86,16 +86,17 @@ namespace garge_api.Services
             var userId = user.Id;
             var ct = cancellationToken;
 
-            // The devices the account owns or once owned are locked here in one go before anything changes. That keeps
-            // the standard lock order across gateways, and a claim on one of these devices waits for the deletion.
-            var ownedSensorIds = await db.UserSensors.Where(us => us.UserId == userId && us.IsOwner).Select(us => us.SensorId)
-                .Union(db.SensorOwnershipPeriods.Where(p => p.UserId == userId && !p.FromShare).Select(p => p.SensorId))
+            // Every device the deletion touches is locked here in one go before anything changes, so all its locks are
+            // taken in the standard order and a claim on one of these devices waits for the deletion. The set must cover
+            // every device the erasers touch. The anonymization of share periods locks their gateways too.
+            var sensorIds = await db.UserSensors.Where(us => us.UserId == userId).Select(us => us.SensorId)
+                .Union(db.SensorOwnershipPeriods.Where(p => p.UserId == userId).Select(p => p.SensorId))
                 .ToListAsync(ct);
-            var gateways = await db.Sensors.Where(s => ownedSensorIds.Contains(s.Id)).Select(s => s.ParentName).Distinct().ToListAsync(ct);
-            var ownedSwitchIds = await db.UserSwitches.Where(us => us.UserId == userId && us.IsOwner).Select(us => us.SwitchId)
-                .Union(db.SwitchOwnershipPeriods.Where(p => p.UserId == userId && !p.FromShare).Select(p => p.SwitchId))
+            var gateways = await db.Sensors.Where(s => sensorIds.Contains(s.Id)).Select(s => s.ParentName).Distinct().ToListAsync(ct);
+            var switchIds = await db.UserSwitches.Where(us => us.UserId == userId).Select(us => us.SwitchId)
+                .Union(db.SwitchOwnershipPeriods.Where(p => p.UserId == userId).Select(p => p.SwitchId))
                 .ToListAsync(ct);
-            await DeviceRowLocks.LockDevicesAsync(db, gateways, ownedSwitchIds, ct);
+            await DeviceRowLocks.LockDevicesAsync(db, gateways, switchIds, ct);
 
             _ownedGateways = await db.UserSensors.Where(us => us.UserId == userId && us.IsOwner)
                 .Join(db.Sensors, us => us.SensorId, s => s.Id, (us, s) => s.ParentName)
