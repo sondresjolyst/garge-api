@@ -82,15 +82,14 @@ namespace garge_api.Helpers
                     .AnyAsync(ct);
                 if (hasDirectOwner || hasIndirectOwner) continue; // Still owned, so its shares stay.
                 orphaned.Add(sw.Id);
+                // The cache can still hold the owner it just lost, shares or not.
+                ownership.InvalidateSwitch(sw.Id);
 
                 var viewers = await db.UserSwitches
                     .Where(us => us.SwitchId == sw.Id && !us.IsOwner)
                     .ToListAsync(ct);
-                if (viewers.Count == 0) continue;
-
                 foreach (var viewer in viewers)
                     await SwitchRemoval.RemoveMemberAsync(db, sw.Id, viewer.UserId, ct);
-                ownership.InvalidateSwitch(sw.Id);
             }
             return orphaned;
         }

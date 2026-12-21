@@ -28,8 +28,9 @@ namespace garge_api.Helpers
         public static async Task LockDevicesAsync(ApplicationDbContext db, IReadOnlyCollection<string> parentNames,
             IReadOnlyCollection<int> switchIds, CancellationToken ct = default)
         {
-            if ((parentNames.Count == 0 && switchIds.Count == 0) || !db.Database.IsRelational()) return;
-            var names = parentNames.ToArray();
+            // A sensor without a gateway has an empty ParentName, which would match every other such sensor.
+            var names = parentNames.Where(n => !string.IsNullOrEmpty(n)).Distinct().ToArray();
+            if ((names.Length == 0 && switchIds.Count == 0) || !db.Database.IsRelational()) return;
             var ids = switchIds.ToArray();
             await db.Database.ExecuteSqlAsync(
                 $"SELECT 1 FROM \"Sensors\" WHERE \"ParentName\" = ANY({names}) ORDER BY \"Id\" FOR NO KEY UPDATE", ct);

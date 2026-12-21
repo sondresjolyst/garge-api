@@ -67,39 +67,44 @@ namespace garge_api.Services
     }
 
     /// <summary>
-    /// Takes the people a deleted account shared its devices with off every device it was the last owner of, as an
+    /// Takes the people a deleted account shared its devices with off every device it leaves with no owner, as an
     /// owner's unclaim does. Inside the deletion it locks the account's devices and removes those sharees with their
-    /// personal rows, ending their share periods. Once the deletion commits it revokes the shares of sockets left with
-    /// no owner and sends the account's gateways their settings again. A device someone else still owns keeps its shares.
+    /// personal rows, ending their share periods. That covers the sensors it was the last owner of, the switches it
+    /// owned directly and the sockets it owned through its gateways. Once the deletion commits it clears the cached
+    /// access of those devices and sends the account's gateways their settings again. A device someone else still owns
+    /// keeps its shares.
     /// </summary>
     public sealed class AccountShareRemoval(ApplicationDbContext db, IDeviceOwnershipService ownership, ISecurityModeService security,
         ILogger<AccountShareRemoval> logger) : IAccountDataEraser<User>, IAccountDeletedHandler<User>
     {
         private List<string> _ownedGateways = [];
         private List<int> _lastOwnedSensorIds = [];
-        private List<int> _lastOwnedSwitchIds = [];
+        private List<int> _ownerlessSwitchIds = [];
 
         public async Task EraseAsync(User user, CancellationToken cancellationToken)
         {
             var userId = user.Id;
             var ct = cancellationToken;
 
-            // Every device the deletion touches, the ones the anonymization moves readings from included, is locked
-            // here in one go before anything changes. That keeps the standard lock order across gateways, and a claim
-            // on one of these devices waits for the deletion.
-            var sensorIds = await db.UserSensors.Where(us => us.UserId == userId).Select(us => us.SensorId)
-                .Union(db.SensorOwnershipPeriods.Where(p => p.UserId == userId).Select(p => p.SensorId))
+            // The devices the account owns or once owned are locked here in one go before anything changes. That keeps
+            // the standard lock order across gateways, and a claim on one of these devices waits for the deletion.
+            var ownedSensorIds = await db.UserSensors.Where(us => us.UserId == userId && us.IsOwner).Select(us => us.SensorId)
+                .Union(db.SensorOwnershipPeriods.Where(p => p.UserId == userId && !p.FromShare).Select(p => p.SensorId))
                 .ToListAsync(ct);
-            var gateways = await db.Sensors.Where(s => sensorIds.Contains(s.Id)).Select(s => s.ParentName).Distinct().ToListAsync(ct);
-            var switchIds = await db.UserSwitches.Where(us => us.UserId == userId).Select(us => us.SwitchId)
-                .Union(db.SwitchOwnershipPeriods.Where(p => p.UserId == userId).Select(p => p.SwitchId))
+            var gateways = await db.Sensors.Where(s => ownedSensorIds.Contains(s.Id)).Select(s => s.ParentName).Distinct().ToListAsync(ct);
+            var ownedSwitchIds = await db.UserSwitches.Where(us => us.UserId == userId && us.IsOwner).Select(us => us.SwitchId)
+                .Union(db.SwitchOwnershipPeriods.Where(p => p.UserId == userId && !p.FromShare).Select(p => p.SwitchId))
                 .ToListAsync(ct);
-            await DeviceRowLocks.LockDevicesAsync(db, gateways, switchIds, ct);
+            await DeviceRowLocks.LockDevicesAsync(db, gateways, ownedSwitchIds, ct);
 
-            var ownedSensorIds = await db.UserSensors.Where(us => us.UserId == userId && us.IsOwner).Select(us => us.SensorId).ToListAsync(ct);
-            _ownedGateways = await db.Sensors.Where(s => ownedSensorIds.Contains(s.Id) && s.ParentName != "")
-                .Select(s => s.ParentName).Distinct().ToListAsync(ct);
+            _ownedGateways = await db.UserSensors.Where(us => us.UserId == userId && us.IsOwner)
+                .Join(db.Sensors, us => us.SensorId, s => s.Id, (us, s) => s.ParentName)
+                .Where(parentName => parentName != "")
+                .Distinct()
+                .ToListAsync(ct);
 
+            // The sharees' periods end now, as in an owner's unclaim, and the unclaimed history job deletes them once
+            // the retention time has passed.
             _lastOwnedSensorIds = await db.UserSensors
                 .Where(us => us.UserId == userId && us.IsOwner
                     && !db.UserSensors.Any(o => o.SensorId == us.SensorId && o.IsOwner && o.UserId != userId))
@@ -112,17 +117,19 @@ namespace garge_api.Services
                     await SensorRemoval.RemoveMemberAsync(db, sensorId, shareeId, ct);
             }
 
-            // A socket is still owned through a sensor someone else owns on a device that found it, so only a socket
-            // with no other direct or such owner loses its shares.
-            _lastOwnedSwitchIds = await db.UserSwitches
-                .Where(us => us.UserId == userId && us.IsOwner
-                    && !db.UserSwitches.Any(o => o.SwitchId == us.SwitchId && o.IsOwner && o.UserId != userId)
-                    && !db.Switches.Any(sw => sw.Id == us.SwitchId && db.DiscoveredDevices.Any(dd => dd.Target == sw.Name
+            // A switch the account owned directly or through one of its gateways loses its shares when nobody else owns
+            // it, directly or through a sensor they own on a device that found it.
+            var ownedGateways = _ownedGateways;
+            _ownerlessSwitchIds = await db.Switches
+                .Where(sw => (db.UserSwitches.Any(us => us.SwitchId == sw.Id && us.UserId == userId && us.IsOwner)
+                        || db.DiscoveredDevices.Any(dd => dd.Target == sw.Name && ownedGateways.Contains(dd.DiscoveredBy)))
+                    && !db.UserSwitches.Any(o => o.SwitchId == sw.Id && o.IsOwner && o.UserId != userId)
+                    && !db.DiscoveredDevices.Any(dd => dd.Target == sw.Name
                         && db.Sensors.Any(s => s.ParentName == dd.DiscoveredBy
-                            && db.UserSensors.Any(o => o.SensorId == s.Id && o.IsOwner && o.UserId != userId)))))
-                .Select(us => us.SwitchId)
+                            && db.UserSensors.Any(o => o.SensorId == s.Id && o.IsOwner && o.UserId != userId))))
+                .Select(sw => sw.Id)
                 .ToListAsync(ct);
-            foreach (var switchId in _lastOwnedSwitchIds)
+            foreach (var switchId in _ownerlessSwitchIds)
             {
                 var shareeIds = await db.UserSwitches.Where(us => us.SwitchId == switchId && !us.IsOwner).Select(us => us.UserId).ToListAsync(ct);
                 foreach (var shareeId in shareeIds)
@@ -132,23 +139,27 @@ namespace garge_api.Services
 
         public async Task OnDeletedAsync(User user, CancellationToken cancellationToken)
         {
-            foreach (var sensorId in _lastOwnedSensorIds) ownership.InvalidateSensor(sensorId);
-            foreach (var switchId in _lastOwnedSwitchIds) ownership.InvalidateSwitch(switchId);
-
             // The deletion has committed, so a client that hangs up must not skip this, and a failure must not reach
             // the caller. The rules touching these devices are reconciled by AccountRuleReconcile after this.
-            foreach (var gateway in _ownedGateways)
+            try
             {
-                try
+                foreach (var sensorId in _lastOwnedSensorIds) ownership.InvalidateSensor(sensorId);
+                foreach (var switchId in _ownerlessSwitchIds) ownership.InvalidateSwitch(switchId);
+                foreach (var gateway in _ownedGateways)
                 {
-                    await SensorRemoval.FinishRemovalAsync(db, ownership, security, gateway, ownerRemoved: true, CancellationToken.None);
+                    try
+                    {
+                        await security.RecomputeDeviceAsync(gateway, CancellationToken.None);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "Sending device settings after an account deletion failed for device {ParentName}", LogSanitizer.Sanitize(gateway));
+                    }
                 }
-                catch (Exception ex)
-                {
-                    // Unsaved changes of the failed gateway must not be saved by the next one.
-                    db.ChangeTracker.Clear();
-                    logger.LogError(ex, "Revoking socket shares after an account deletion failed for device {ParentName}", LogSanitizer.Sanitize(gateway));
-                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Finishing the share removal after an account deletion failed");
             }
         }
     }

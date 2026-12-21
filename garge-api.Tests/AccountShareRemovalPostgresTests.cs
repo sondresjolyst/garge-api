@@ -1,4 +1,5 @@
 using garge_api.Models;
+using garge_api.Models.Sensor;
 using garge_api.Services;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -30,6 +31,15 @@ public class AccountShareRemovalPostgresTests
         try
         {
             AccountShareSeed.Seed(db);
+            // Sensors without a gateway have an empty ParentName, and user-1 only has a share of v's sensor 3.
+            db.Sensors.AddRange(
+                new Sensor { Id = 4, Name = "loose_4", Type = "voltage", Role = "sensor", RegistrationCode = "rc4", DefaultName = "Battery", ParentName = "" },
+                new Sensor { Id = 5, Name = "loose_5", Type = "voltage", Role = "sensor", RegistrationCode = "rc5", DefaultName = "Battery", ParentName = "" });
+            db.UserSensors.AddRange(
+                new UserSensor { UserId = "user-1", SensorId = 4, IsOwner = true },
+                new UserSensor { UserId = "x", SensorId = 5, IsOwner = true },
+                new UserSensor { UserId = "user-1", SensorId = 3, IsOwner = false });
+            db.SensorOwnershipPeriods.Add(new SensorOwnershipPeriod { UserId = "user-1", SensorId = 3, StartedAt = AccountShareSeed.Start, FromShare = true });
             await db.SaveChangesAsync(Ct);
             var user = await db.Users.SingleAsync(u => u.Id == "user-1", Ct);
 
@@ -45,6 +55,7 @@ public class AccountShareRemovalPostgresTests
                 Assert.True(await IsLockedAsync(other, "Switches", 11));
                 Assert.True(await IsLockedAsync(other, "Switches", 13));
                 Assert.False(await IsLockedAsync(other, "Sensors", 3));
+                Assert.False(await IsLockedAsync(other, "Sensors", 5));
             }
         }
         finally

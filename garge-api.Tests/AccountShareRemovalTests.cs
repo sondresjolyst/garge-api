@@ -1,3 +1,4 @@
+using garge_api.Helpers;
 using garge_api.Models;
 using garge_api.Models.Mqtt;
 using garge_api.Models.Sensor;
@@ -118,14 +119,15 @@ public class AccountShareRemovalTests : ControllerTestBase
         await Removal(db).EraseAsync(user, Ct);
         await db.SaveChangesAsync(Ct);
 
-        // The erasers after this one remove the user's own rows, and socket 13 loses its share once the deletion commits.
+        // The erasers after this one remove the user's own rows.
         Assert.Equal(new[]
         {
             "s1:user-1", "s2:co", "s2:user-1", "s2:w", "s3:v", "s3:x",
-            "w10:user-1", "w11:co", "w11:user-1", "w11:w", "w12:user-1", "w12:w", "w13:v",
+            "w10:user-1", "w11:co", "w11:user-1", "w11:w", "w12:user-1", "w12:w",
         }, await AccountShareSeed.MembersAsync(db, Ct));
         Assert.False(await AccountShareSeed.SensorPeriodOpenAsync(db, "v", 1, Ct));
         Assert.False(await AccountShareSeed.SwitchPeriodOpenAsync(db, "v", 10, Ct));
+        Assert.False(await AccountShareSeed.SwitchPeriodOpenAsync(db, "v", 13, Ct));
         Assert.False(await db.UserSensorCustomNames.AnyAsync(x => x.UserId == "v", Ct));
         Assert.False(await db.UserSensorSecurities.AnyAsync(x => x.UserId == "v", Ct));
         Assert.False(await db.UserSensorVoltageThresholds.AnyAsync(x => x.UserId == "v", Ct));
@@ -142,7 +144,7 @@ public class AccountShareRemovalTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task Deleting_the_account_revokes_socket_shares_left_without_an_owner_and_recomputes_the_owned_devices()
+    public async Task Deleting_the_account_removes_the_shares_of_devices_left_without_an_owner_and_recomputes_the_owned_devices()
     {
         var dbName = Guid.NewGuid().ToString();
         var services = new ServiceCollection();
@@ -189,7 +191,7 @@ public class AccountShareRemovalTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task The_cache_forgets_the_removed_shares_after_the_commit()
+    public async Task The_handler_invalidates_the_cached_access_of_every_device_that_lost_its_shares()
     {
         // A read between an invalidation inside the transaction and the commit would cache the old shares again.
         using var db = CreateDbContext();
@@ -206,6 +208,7 @@ public class AccountShareRemovalTests : ControllerTestBase
 
         ownership.Verify(o => o.InvalidateSensor(1), Times.Once);
         ownership.Verify(o => o.InvalidateSwitch(10), Times.Once);
+        ownership.Verify(o => o.InvalidateSwitch(13), Times.Once);
     }
 
     [Fact]
@@ -226,5 +229,25 @@ public class AccountShareRemovalTests : ControllerTestBase
 
         security.Verify(s => s.RecomputeDeviceAsync("gw", It.IsAny<CancellationToken>()), Times.Once);
         security.Verify(s => s.RecomputeDeviceAsync("gw2", It.IsAny<CancellationToken>()), Times.Once);
+    }
+}
+
+public class SensorRemovalTests : ControllerTestBase
+{
+    [Fact]
+    public async Task A_socket_left_without_an_owner_and_without_shares_still_drops_its_cached_owner()
+    {
+        using var db = CreateDbContext();
+        db.Sensors.Add(new Sensor { Id = 1, Name = "gw_voltage", Type = "voltage", Role = "sensor", RegistrationCode = "rc1", DefaultName = "Battery", ParentName = "gw" });
+        db.Switches.Add(new Switch { Id = 10, Name = "sock", Type = "socket", Role = "switch", RegistrationCode = "sw10" });
+        db.DiscoveredDevices.Add(new DiscoveredDevice { DiscoveredBy = "gw", Target = "sock", Type = "socket", Timestamp = AccountShareSeed.Start });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var ownership = new Mock<IDeviceOwnershipService>();
+
+        var orphaned = await SensorRemoval.FinishRemovalAsync(db, ownership.Object, Mock.Of<ISecurityModeService>(), "gw",
+            ownerRemoved: true, TestContext.Current.CancellationToken);
+
+        Assert.Equal(new[] { 10 }, orphaned);
+        ownership.Verify(o => o.InvalidateSwitch(10), Times.Once);
     }
 }
