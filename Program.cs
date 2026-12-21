@@ -102,10 +102,14 @@ namespace garge_api
             builder.Services.AddAppKitAccounts<User, ApplicationDbContext>(o => o.AdminRole = RoleNames.Admin);
             builder.Services.AddScoped<IAutomationRuleReconciler, AutomationRuleReconciler>();
             builder.Services.AddScoped<AccountRuleReconcile>();
+            builder.Services.AddScoped<AccountShareRemoval>();
             builder.Services.AddScoped<IAccountDataEraser<User>>(sp => sp.GetRequiredService<AccountRuleReconcile>());
+            // Before AccountDataEraser, so the devices are locked before the anonymization touches them.
+            builder.Services.AddScoped<IAccountDataEraser<User>>(sp => sp.GetRequiredService<AccountShareRemoval>());
             builder.Services.AddScoped<IAccountDataEraser<User>, AccountDataEraser>();
             builder.Services.AddScoped<IAccountDeletedHandler<User>, AccountHubDisconnect>();
             builder.Services.AddScoped<IAccountDeletedHandler<User>, AccountSubscriptionStop>();
+            builder.Services.AddScoped<IAccountDeletedHandler<User>>(sp => sp.GetRequiredService<AccountShareRemoval>());
             builder.Services.AddScoped<IAccountDeletedHandler<User>>(sp => sp.GetRequiredService<AccountRuleReconcile>());
             builder.Services.AddAppKitAuth<ApplicationDbContext>(builder.Configuration.GetSection("Jwt"));
             builder.Services.AddProblemDetails();

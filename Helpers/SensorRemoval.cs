@@ -89,15 +89,7 @@ namespace garge_api.Helpers
                 if (viewers.Count == 0) continue;
 
                 foreach (var viewer in viewers)
-                {
-                    db.UserSwitches.Remove(viewer);
-                    var periods = await db.SwitchOwnershipPeriods
-                        .Where(p => p.UserId == viewer.UserId && p.SwitchId == sw.Id && p.EndedAt == null)
-                        .ToListAsync(ct);
-                    foreach (var p in periods) p.EndedAt = DateTime.UtcNow;
-                    db.UserSwitchCustomNames.RemoveRange(
-                        db.UserSwitchCustomNames.Where(x => x.UserId == viewer.UserId && x.SwitchId == sw.Id));
-                }
+                    await SwitchRemoval.RemoveMemberAsync(db, sw.Id, viewer.UserId, ct);
                 ownership.InvalidateSwitch(sw.Id);
             }
             return orphaned;

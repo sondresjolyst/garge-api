@@ -114,22 +114,8 @@ namespace garge_api.Controllers
         /// Removes one user's direct membership and personal rows for a switch: the UserSwitch row, any
         /// open ownership period (closed now), and their custom name. Does not save changes or invalidate the cache.
         /// </summary>
-        private async Task CleanUserSwitchDataAsync(int switchId, string userId)
-        {
-            var membership = await _context.UserSwitches
-                .FirstOrDefaultAsync(us => us.UserId == userId && us.SwitchId == switchId);
-            if (membership != null)
-                _context.UserSwitches.Remove(membership);
-
-            var openPeriods = await _context.SwitchOwnershipPeriods
-                .Where(p => p.UserId == userId && p.SwitchId == switchId && p.EndedAt == null)
-                .ToListAsync();
-            foreach (var period in openPeriods)
-                period.EndedAt = DateTime.UtcNow;
-
-            _context.UserSwitchCustomNames.RemoveRange(
-                _context.UserSwitchCustomNames.Where(x => x.UserId == userId && x.SwitchId == switchId));
-        }
+        private Task CleanUserSwitchDataAsync(int switchId, string userId)
+            => SwitchRemoval.RemoveMemberAsync(_context, switchId, userId);
 
         /// <summary>
         /// Bounds switch telemetry to the caller's own ownership window(s): a direct ownership period

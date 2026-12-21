@@ -20,5 +20,21 @@ namespace garge_api.Helpers
             await db.Database.ExecuteSqlAsync(
                 $"SELECT 1 FROM \"Switches\" WHERE \"Name\" IN (SELECT \"Target\" FROM \"DiscoveredDevices\" WHERE \"DiscoveredBy\" = {parentName}) ORDER BY \"Id\" FOR NO KEY UPDATE", ct);
         }
+
+        /// <summary>
+        /// Locks every sensor on the gateways, then every switch they have discovered together with the given switches.
+        /// One call keeps the order across several gateways, which locking them one at a time would not.
+        /// </summary>
+        public static async Task LockDevicesAsync(ApplicationDbContext db, IReadOnlyCollection<string> parentNames,
+            IReadOnlyCollection<int> switchIds, CancellationToken ct = default)
+        {
+            if ((parentNames.Count == 0 && switchIds.Count == 0) || !db.Database.IsRelational()) return;
+            var names = parentNames.ToArray();
+            var ids = switchIds.ToArray();
+            await db.Database.ExecuteSqlAsync(
+                $"SELECT 1 FROM \"Sensors\" WHERE \"ParentName\" = ANY({names}) ORDER BY \"Id\" FOR NO KEY UPDATE", ct);
+            await db.Database.ExecuteSqlAsync(
+                $"SELECT 1 FROM \"Switches\" WHERE \"Id\" = ANY({ids}) OR \"Name\" IN (SELECT \"Target\" FROM \"DiscoveredDevices\" WHERE \"DiscoveredBy\" = ANY({names})) ORDER BY \"Id\" FOR NO KEY UPDATE", ct);
+        }
     }
 }
