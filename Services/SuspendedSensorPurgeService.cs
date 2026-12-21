@@ -99,8 +99,8 @@ namespace garge_api.Services
 
                 try
                 {
-                    await PurgeOneAsync(db, anonymizer, ownership, rules, security, item.UserId, item.SensorId, ct);
-                    purged++;
+                    if (await PurgeOneAsync(db, anonymizer, ownership, rules, security, item.UserId, item.SensorId, cutoff, ct))
+                        purged++;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -113,38 +113,57 @@ namespace garge_api.Services
             return purged;
         }
 
-        private static async Task PurgeOneAsync(ApplicationDbContext db, IAnonymizationService anonymizer,
+        /// <summary>
+        /// Purges one sensor. The anonymization and the removal run in one transaction that first locks the gateway's
+        /// rows, as a claim does, and checks again that the sensor is still due. Returns false when it no longer is.
+        /// </summary>
+        private static async Task<bool> PurgeOneAsync(ApplicationDbContext db, IAnonymizationService anonymizer,
             IDeviceOwnershipService ownership, IAutomationRuleReconciler rules, ISecurityModeService security,
-            string userId, int sensorId, CancellationToken ct)
+            string userId, int sensorId, DateTime cutoff, CancellationToken ct)
         {
-            // Move this owner's exclusive telemetry to the ML store and delete its period(s). Share periods do not
-            // keep readings back, so the readings people saw through a share go too.
-            var periods = await db.SensorOwnershipPeriods
-                .Where(p => p.UserId == userId && p.SensorId == sensorId && !p.FromShare)
-                .Select(p => new { p.Id, p.StartedAt, p.EndedAt })
-                .ToListAsync(ct);
+            var parentName = await db.Sensors.Where(s => s.Id == sensorId).Select(s => s.ParentName).FirstOrDefaultAsync(ct);
             var windowEnd = DateTime.UtcNow;
-            foreach (var period in periods)
-                await anonymizer.AnonymizeSensorPeriodAsync(period.Id, ct);
+            List<(int Id, DateTime StartedAt, DateTime? EndedAt)> periods;
+            await using (var transaction = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null)
+            {
+                await DeviceRowLocks.LockGatewayAsync(db, parentName, ct);
+                // The owner may have resumed the sensor or opted back in since the list was read.
+                var stillDue = await db.UserSensors.AnyAsync(us => us.UserId == userId && us.SensorId == sensorId && us.IsOwner
+                    && us.SuspendedAt != null && us.SuspendedAt < cutoff
+                    && db.Users.Any(u => u.Id == userId && u.DataRetentionOptOutAt != null), ct);
+                if (!stillDue)
+                    return false;
 
-            // Force-unclaim: remove ownership and the owner's personal rows for this sensor. As in an owner's
-            // unclaim, the people it is shared with lose it too, with their personal rows.
-            await SensorRemoval.RemoveMemberAsync(db, sensorId, userId, ct);
-            var viewerIds = await db.UserSensors
-                .Where(us => us.SensorId == sensorId && !us.IsOwner)
-                .Select(us => us.UserId)
-                .ToListAsync(ct);
-            foreach (var viewerId in viewerIds)
-                await SensorRemoval.RemoveMemberAsync(db, sensorId, viewerId, ct);
-            // Access through a share came from the owner, so no share period of the sensor may later reopen a view
-            // of the purged window. Periods of anyone who owned it stay.
-            db.SensorOwnershipPeriods.RemoveRange(db.SensorOwnershipPeriods.Where(p => p.SensorId == sensorId && p.FromShare));
-            await db.SaveChangesAsync(ct);
+                // Move this owner's exclusive telemetry to the ML store and delete its period(s). Share periods do not
+                // keep readings back, so the readings people saw through a share go too.
+                periods = (await db.SensorOwnershipPeriods
+                    .Where(p => p.UserId == userId && p.SensorId == sensorId && !p.FromShare)
+                    .Select(p => new { p.Id, p.StartedAt, p.EndedAt })
+                    .ToListAsync(ct))
+                    .Select(p => (p.Id, p.StartedAt, p.EndedAt)).ToList();
+                foreach (var period in periods)
+                    await anonymizer.AnonymizeSensorPeriodAsync(period.Id, ct);
+
+                // Force-unclaim: remove ownership and the owner's personal rows for this sensor. As in an owner's
+                // unclaim, the people it is shared with lose it too, with their personal rows.
+                await SensorRemoval.RemoveMemberAsync(db, sensorId, userId, ct);
+                var viewerIds = await db.UserSensors
+                    .Where(us => us.SensorId == sensorId && !us.IsOwner)
+                    .Select(us => us.UserId)
+                    .ToListAsync(ct);
+                foreach (var viewerId in viewerIds)
+                    await SensorRemoval.RemoveMemberAsync(db, sensorId, viewerId, ct);
+                // Access through a share came from the owner, so no share period of the sensor may later reopen a view
+                // of the purged window. Periods of anyone who owned it stay.
+                db.SensorOwnershipPeriods.RemoveRange(db.SensorOwnershipPeriods.Where(p => p.SensorId == sensorId && p.FromShare));
+                await db.SaveChangesAsync(ct);
+                if (transaction != null)
+                    await transaction.CommitAsync(ct);
+            }
 
             try
             {
                 // Shares of a socket left with no owner are revoked, and the device gets its settings again.
-                var parentName = await db.Sensors.Where(s => s.Id == sensorId).Select(s => s.ParentName).FirstOrDefaultAsync(ct);
                 var orphanedSockets = await SensorRemoval.FinishRemovalAsync(db, ownership, security, parentName, ownerRemoved: true, ct);
 
                 // A socket left with no owner was reached through this owner's sensor, so its share periods go and
@@ -164,6 +183,7 @@ namespace garge_api.Services
                 // The owner no longer edits this sensor, so rules that relied on that stop running.
                 await rules.ReconcileRulesTouchingAsync([sensorId], ct);
             }
+            return true;
         }
     }
 }

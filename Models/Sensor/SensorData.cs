@@ -4,7 +4,7 @@ using garge_api.Models.Common;
 
 namespace garge_api.Models.Sensor
 {
-    public class SensorData : ITimestamped
+    public class SensorData : ITelemetryReading
     {
         [Key]
         public int Id { get; set; }

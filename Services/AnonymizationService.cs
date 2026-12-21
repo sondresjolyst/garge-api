@@ -1,7 +1,9 @@
 using System.Globalization;
 using garge_api.Constants;
+using garge_api.Helpers;
 using garge_api.Models;
 using garge_api.Models.Anonymized;
+using garge_api.Models.Common;
 using garge_api.Models.Sensor;
 using Microsoft.EntityFrameworkCore;
 
@@ -15,7 +17,10 @@ namespace garge_api.Services
     /// </summary>
     public interface IAnonymizationService
     {
-        /// <summary>Anonymize the telemetry exclusive to a sensor ownership period, then delete the period. Returns readings moved.</summary>
+        /// <summary>
+        /// Anonymize the telemetry exclusive to a sensor ownership period, then delete the period. Readings of the
+        /// switches the sensor's device found go too when no one else can read them. Returns sensor readings moved.
+        /// </summary>
         Task<int> AnonymizeSensorPeriodAsync(int periodId, CancellationToken ct = default);
 
         /// <summary>Anonymize the telemetry exclusive to a switch ownership period, then delete the period. Returns readings moved.</summary>
@@ -24,7 +29,8 @@ namespace garge_api.Services
         /// <summary>
         /// Anonymize a switch's telemetry inside [start, end) that no one who still owns it can read: not covered by
         /// an ownership period of the switch, nor by one of a sensor whose device found it. Share periods do not
-        /// count. Used when the purge removes the last owner of the sensor a socket was reached through.
+        /// count. Used when a sensor ownership period is anonymized and when the purge removes the last owner of the
+        /// sensor a socket was reached through.
         /// </summary>
         Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, CancellationToken ct = default);
     }
@@ -73,33 +79,12 @@ namespace garge_api.Services
             // Telemetry exclusive to this period: inside [start, end) and not covered by any OTHER
             // ownership period of someone who owned the sensor (an open period covers through the present).
             // Co-owned ranges stay put. A share period never protects readings, as its access came from an owner.
-            var exclusive = await _db.SensorData
+            var exclusive = _db.SensorData
                 .Where(sd => sd.SensorId == sensorId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SensorOwnershipPeriods.Any(q => q.Id != period.Id && q.SensorId == sensorId && !q.FromShare
-                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)))
-                .OrderBy(sd => sd.Timestamp)
-                .ToListAsync(ct);
-
-            var moved = 0;
-            if (exclusive.Count > 0)
-            {
-                var sensor = await _db.Sensors.FirstOrDefaultAsync(s => s.Id == sensorId, ct);
-                var series = new AnonymizedSeries
-                {
-                    SourceType = sensor?.Type ?? "unknown",
-                    AnonymizedAt = DateTime.UtcNow
-                };
-                _db.AnonymizedSeries.Add(series);
-                await _db.SaveChangesAsync(ct); // assigns series.Id
-
-                foreach (var sd in exclusive)
-                {
-                    if (!TryParseValue(sd.Value, out var value)) continue;
-                    _db.AnonymizedReadings.Add(new AnonymizedReading { SeriesId = series.Id, Value = value, Timestamp = sd.Timestamp });
-                    moved++;
-                }
-                _db.SensorData.RemoveRange(exclusive);
-            }
+                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
+            var sensor = await _db.Sensors.Where(s => s.Id == sensorId).Select(s => new { s.Type, s.ParentName }).FirstOrDefaultAsync(ct);
+            var moved = await MoveReadingsAsync(exclusive, sensor?.Type ?? "unknown", ct);
 
             // Derived battery data in the exclusive range is regenerable from raw voltage — drop it.
             var batteryHealth = await _db.BatteryHealthData
@@ -140,6 +125,24 @@ namespace garge_api.Services
             foreach (var charge in keptCharges.Except(chargeEvents))
                 ClearValuesFromErasedReadings(charge, start, end, otherPeriods);
 
+            // The owner read every switch the gateway has discovered through this period, so those readings lose that
+            // cover. Readings a switch owner or another sensor owner can still read stay. This runs before the period
+            // goes, so a failure here leaves the period for the next run to finish.
+            var parentName = sensor?.ParentName;
+            if (!string.IsNullOrEmpty(parentName))
+            {
+                // A claim on the gateway locks the same rows before it adds its period, so inside a transaction it
+                // waits for this or is seen here.
+                await DeviceRowLocks.LockGatewayAsync(_db, parentName, ct);
+                var foundSwitchIds = await _db.Switches
+                    .Where(sw => _db.DiscoveredDevices.Any(dd => dd.DiscoveredBy == parentName && dd.Target == sw.Name))
+                    .OrderBy(sw => sw.Id)
+                    .Select(sw => sw.Id)
+                    .ToListAsync(ct);
+                foreach (var switchId in foundSwitchIds)
+                    await AnonymizeSwitchWindowAsync(switchId, start, end, period.Id, ct);
+            }
+
             _db.SensorOwnershipPeriods.Remove(period);
             await _db.SaveChangesAsync(ct);
 
@@ -156,12 +159,18 @@ namespace garge_api.Services
             var start = period.StartedAt;
             var end = period.EndedAt ?? DateTime.UtcNow;
 
+            // An owner of a sensor on the device that found the switch reads its readings too, so those stay.
+            var switchEntity = await _db.Switches.Where(s => s.Id == switchId).Select(s => new { s.Name, s.Type }).FirstOrDefaultAsync(ct);
+            var switchName = switchEntity?.Name;
+            var foundBy = _db.DiscoveredDevices.Where(dd => dd.Target == switchName).Select(dd => dd.DiscoveredBy);
             var exclusive = _db.SwitchData
                 .Where(sd => sd.SwitchId == switchId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SwitchOwnershipPeriods.Any(q => q.Id != period.Id && q.SwitchId == switchId && !q.FromShare
+                        && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt))
+                    && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare
+                        && _db.Sensors.Any(s => s.Id == q.SensorId && foundBy.Contains(s.ParentName))
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
-            var switchType = await _db.Switches.Where(s => s.Id == switchId).Select(s => s.Type).FirstOrDefaultAsync(ct);
-            var moved = await MoveSwitchReadingsAsync(exclusive, switchType ?? SwitchTypes.Socket, ct);
+            var moved = await MoveReadingsAsync(exclusive, switchEntity?.Type ?? SwitchTypes.Socket, ct);
 
             _db.SwitchOwnershipPeriods.Remove(period);
             await _db.SaveChangesAsync(ct);
@@ -170,7 +179,14 @@ namespace garge_api.Services
             return moved;
         }
 
-        public async Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, CancellationToken ct = default)
+        public Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, CancellationToken ct = default) =>
+            AnonymizeSwitchWindowAsync(switchId, start, end, endingSensorPeriodId: null, ct);
+
+        /// <summary>
+        /// As the public overload, except that the sensor period being anonymized, which still exists until the
+        /// switches are done, does not keep readings.
+        /// </summary>
+        private async Task<int> AnonymizeSwitchWindowAsync(int switchId, DateTime start, DateTime end, int? endingSensorPeriodId, CancellationToken ct)
         {
             var switchEntity = await _db.Switches.FirstOrDefaultAsync(s => s.Id == switchId, ct);
             if (switchEntity == null) return 0;
@@ -180,24 +196,27 @@ namespace garge_api.Services
                 .Where(sd => sd.SwitchId == switchId && sd.Timestamp >= start && sd.Timestamp < end
                     && !_db.SwitchOwnershipPeriods.Any(q => q.SwitchId == switchId && !q.FromShare
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt))
-                    && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare
+                    && !_db.SensorOwnershipPeriods.Any(q => !q.FromShare && q.Id != endingSensorPeriodId
                         && _db.Sensors.Any(s => s.Id == q.SensorId && foundBy.Contains(s.ParentName))
                         && sd.Timestamp >= q.StartedAt && (q.EndedAt == null || sd.Timestamp < q.EndedAt)));
-            var moved = await MoveSwitchReadingsAsync(readings, switchEntity.Type, ct);
+            var moved = await MoveReadingsAsync(readings, switchEntity.Type, ct);
 
             _logger.LogInformation("Anonymized switch {SwitchId} window: moved {Moved} readings", switchId, moved);
             return moved;
         }
 
-        internal const int SwitchReadingsPerChunk = 5000;
+        internal const int ReadingsPerChunk = 5000;
 
         /// <summary>
-        /// Moves the switch readings the query matches into one anonymized series, a chunk at a time in
+        /// Moves the readings the query matches into one anonymized series, a chunk at a time in
         /// (Timestamp, Id) order, and saves after each chunk. Each chunk starts after the last row of the one before,
         /// so the query never reads from the start again. The series is saved with the first chunk.
         /// Returns the number of readings moved.
+        /// <para>Without a transaction around the caller, a failure after some chunks leaves those chunks moved and
+        /// the period in place. The next run moves the rest into a second series, so no reading stays raw or is
+        /// copied twice. The unclaimed-history job and account deletion run it inside one transaction.</para>
         /// </summary>
-        private async Task<int> MoveSwitchReadingsAsync(IQueryable<Models.Switch.SwitchData> readings, string sourceType, CancellationToken ct)
+        private async Task<int> MoveReadingsAsync<T>(IQueryable<T> readings, string sourceType, CancellationToken ct) where T : class, ITelemetryReading
         {
             AnonymizedSeries? series = null;
             var moved = 0;
@@ -208,7 +227,7 @@ namespace garge_api.Services
                 var page = lastTimestamp is { } after
                     ? readings.Where(sd => sd.Timestamp > after || (sd.Timestamp == after && sd.Id > lastId))
                     : readings;
-                var chunk = await page.OrderBy(sd => sd.Timestamp).ThenBy(sd => sd.Id).Take(SwitchReadingsPerChunk).ToListAsync(ct);
+                var chunk = await page.OrderBy(sd => sd.Timestamp).ThenBy(sd => sd.Id).Take(ReadingsPerChunk).ToListAsync(ct);
                 if (chunk.Count == 0) return moved;
 
                 if (series == null)
@@ -217,14 +236,19 @@ namespace garge_api.Services
                     _db.AnonymizedSeries.Add(series);
                 }
 
+                var copies = new List<AnonymizedReading>();
                 foreach (var sd in chunk)
                 {
                     if (!TryParseValue(sd.Value, out var value)) continue;
-                    _db.AnonymizedReadings.Add(new AnonymizedReading { Series = series, Value = value, Timestamp = sd.Timestamp });
-                    moved++;
+                    copies.Add(new AnonymizedReading { Series = series, Value = value, Timestamp = sd.Timestamp });
                 }
-                _db.SwitchData.RemoveRange(chunk);
+                _db.AnonymizedReadings.AddRange(copies);
+                _db.Set<T>().RemoveRange(chunk);
                 await _db.SaveChangesAsync(ct);
+                moved += copies.Count;
+                // The saved copies leave the tracker, so memory stays flat however many chunks a device has.
+                foreach (var copy in copies)
+                    _db.Entry(copy).State = EntityState.Detached;
                 lastTimestamp = chunk[^1].Timestamp;
                 lastId = chunk[^1].Id;
             }

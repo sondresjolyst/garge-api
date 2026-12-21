@@ -214,7 +214,8 @@ namespace garge_api.Controllers
                 return StatusCode(410, new { message = "Pairing token has expired." });
             }
 
-            var sensors = await _context.Sensors.Where(s => s.ParentName == parentName).ToListAsync();
+            // Claimed in id order, sensors before switches, the order every lock on these rows takes.
+            var sensors = await _context.Sensors.Where(s => s.ParentName == parentName).OrderBy(s => s.Id).ToListAsync();
 
             // Switches carry no parent name of their own; they hang off a gateway through the
             // discovered-device chain (DiscoveredBy = parent, Target = switch name), the same
@@ -224,7 +225,7 @@ namespace garge_api.Controllers
                 .Select(dd => dd.Target)
                 .Distinct()
                 .ToListAsync();
-            var switches = await _context.Switches.Where(s => switchNames.Contains(s.Name)).ToListAsync();
+            var switches = await _context.Switches.Where(s => switchNames.Contains(s.Name)).OrderBy(s => s.Id).ToListAsync();
 
             if (sensors.Count == 0 && switches.Count == 0)
             {

@@ -144,6 +144,7 @@ namespace garge_api
             builder.Services.AddScoped<ISecurityAlertService, SecurityAlertService>();
             builder.Services.AddHostedService<QuotaReconciliationService>();
             builder.Services.AddHostedService<SuspendedSensorPurgeService>();
+            builder.Services.AddHostedService<UnclaimedHistoryAnonymizationService>();
             builder.Services.AddAppKitDailyStats<ApplicationDbContext, DailyStatSnapshot>(DailyStatsSamplers.Configure);
             builder.Services.AddHostedService<DeletedUserPurgeService>();
             builder.Services.AddScoped<IInvoiceService, InvoiceService>();
