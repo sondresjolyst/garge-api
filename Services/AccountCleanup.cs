@@ -66,6 +66,105 @@ namespace garge_api.Services
         }
     }
 
+    /// <summary>
+    /// Takes the people a deleted account shared its devices with off every device it leaves with no owner, as an
+    /// owner's unclaim does. Inside the deletion it locks the account's devices and removes those sharees with their
+    /// personal rows, ending their share periods. That covers the sensors it was the last owner of, the switches it
+    /// owned directly and the sockets it owned through its gateways. Once the deletion commits it clears the cached
+    /// access of those devices and sends the account's gateways their settings again. A device someone else still owns
+    /// keeps its shares.
+    /// </summary>
+    public sealed class AccountShareRemoval(ApplicationDbContext db, IDeviceOwnershipService ownership, ISecurityModeService security,
+        ILogger<AccountShareRemoval> logger) : IAccountDataEraser<User>, IAccountDeletedHandler<User>
+    {
+        private List<string> _ownedGateways = [];
+        private List<int> _lastOwnedSensorIds = [];
+        private List<int> _ownerlessSwitchIds = [];
+
+        public async Task EraseAsync(User user, CancellationToken cancellationToken)
+        {
+            var userId = user.Id;
+            var ct = cancellationToken;
+
+            // Every device the deletion touches is locked here in one go before anything changes, so all its locks are
+            // taken in the standard order and a claim on one of these devices waits for the deletion. The set must cover
+            // every device the erasers touch. The anonymization of share periods locks their gateways too.
+            var sensorIds = await db.UserSensors.Where(us => us.UserId == userId).Select(us => us.SensorId)
+                .Union(db.SensorOwnershipPeriods.Where(p => p.UserId == userId).Select(p => p.SensorId))
+                .ToListAsync(ct);
+            var gateways = await db.Sensors.Where(s => sensorIds.Contains(s.Id)).Select(s => s.ParentName).Distinct().ToListAsync(ct);
+            var switchIds = await db.UserSwitches.Where(us => us.UserId == userId).Select(us => us.SwitchId)
+                .Union(db.SwitchOwnershipPeriods.Where(p => p.UserId == userId).Select(p => p.SwitchId))
+                .ToListAsync(ct);
+            await DeviceRowLocks.LockDevicesAsync(db, gateways, switchIds, ct);
+
+            _ownedGateways = await db.UserSensors.Where(us => us.UserId == userId && us.IsOwner)
+                .Join(db.Sensors, us => us.SensorId, s => s.Id, (us, s) => s.ParentName)
+                .Where(parentName => parentName != "")
+                .Distinct()
+                .ToListAsync(ct);
+
+            // The sharees' periods end now, as in an owner's unclaim, and the unclaimed history job deletes them once
+            // the retention time has passed.
+            _lastOwnedSensorIds = await db.UserSensors
+                .Where(us => us.UserId == userId && us.IsOwner
+                    && !db.UserSensors.Any(o => o.SensorId == us.SensorId && o.IsOwner && o.UserId != userId))
+                .Select(us => us.SensorId)
+                .ToListAsync(ct);
+            foreach (var sensorId in _lastOwnedSensorIds)
+            {
+                var shareeIds = await db.UserSensors.Where(us => us.SensorId == sensorId && !us.IsOwner).Select(us => us.UserId).ToListAsync(ct);
+                foreach (var shareeId in shareeIds)
+                    await SensorRemoval.RemoveMemberAsync(db, sensorId, shareeId, ct);
+            }
+
+            // A switch the account owned directly or through one of its gateways loses its shares when nobody else owns
+            // it, directly or through a sensor they own on a device that found it.
+            var ownedGateways = _ownedGateways;
+            _ownerlessSwitchIds = await db.Switches
+                .Where(sw => (db.UserSwitches.Any(us => us.SwitchId == sw.Id && us.UserId == userId && us.IsOwner)
+                        || db.DiscoveredDevices.Any(dd => dd.Target == sw.Name && ownedGateways.Contains(dd.DiscoveredBy)))
+                    && !db.UserSwitches.Any(o => o.SwitchId == sw.Id && o.IsOwner && o.UserId != userId)
+                    && !db.DiscoveredDevices.Any(dd => dd.Target == sw.Name
+                        && db.Sensors.Any(s => s.ParentName == dd.DiscoveredBy
+                            && db.UserSensors.Any(o => o.SensorId == s.Id && o.IsOwner && o.UserId != userId))))
+                .Select(sw => sw.Id)
+                .ToListAsync(ct);
+            foreach (var switchId in _ownerlessSwitchIds)
+            {
+                var shareeIds = await db.UserSwitches.Where(us => us.SwitchId == switchId && !us.IsOwner).Select(us => us.UserId).ToListAsync(ct);
+                foreach (var shareeId in shareeIds)
+                    await SwitchRemoval.RemoveMemberAsync(db, switchId, shareeId, ct);
+            }
+        }
+
+        public async Task OnDeletedAsync(User user, CancellationToken cancellationToken)
+        {
+            // The deletion has committed, so a client that hangs up must not skip this, and a failure must not reach
+            // the caller. The rules touching these devices are reconciled by AccountRuleReconcile after this.
+            try
+            {
+                foreach (var sensorId in _lastOwnedSensorIds) ownership.InvalidateSensor(sensorId);
+                foreach (var switchId in _ownerlessSwitchIds) ownership.InvalidateSwitch(switchId);
+                foreach (var gateway in _ownedGateways)
+                {
+                    try
+                    {
+                        await security.RecomputeDeviceAsync(gateway, CancellationToken.None);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "Sending device settings after an account deletion failed for device {ParentName}", LogSanitizer.Sanitize(gateway));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Finishing the share removal after an account deletion failed");
+            }
+        }
+    }
+
     /// <summary>Tells the deleted user's open SignalR connections to disconnect once the deletion commits.</summary>
     public sealed class AccountHubDisconnect(IHubConnectionTracker hubConnections, IHubContext<DeviceHub> hub, ILogger<AccountHubDisconnect> logger)
         : IAccountDeletedHandler<User>
