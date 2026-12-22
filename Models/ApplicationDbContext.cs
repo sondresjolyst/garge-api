@@ -19,7 +19,7 @@ using SjolystInnovation.AppKit.SiteSettings;
 namespace garge_api.Models
 {
     public partial class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options)
-        : IdentityDbContext<User, IdentityRole, string>(options), IDataProtectionKeyContext, IAuthDbContext, IVippsWebhookDbContext
+        : IdentityDbContext<User, IdentityRole, string>(options), IDataProtectionKeyContext, IAuthDbContext, IVippsWebhookDbContext, IAccountConsentDbContext
     {
         public DbSet<DataProtectionKey> DataProtectionKeys { get; set; }
         public DbSet<UserProfile> UserProfiles { get; set; }
@@ -73,11 +73,15 @@ namespace garge_api.Models
         public DbSet<Anonymized.AnonymizedReading> AnonymizedReadings { get; set; }
         public DbSet<PairingToken> PairingTokens { get; set; }
         public DbSet<LegalPage> LegalPages { get; set; }
+        public DbSet<AccountConsent> AccountConsents { get; set; }
+        public DbSet<ConsentRequirement> ConsentRequirements { get; set; }
+        public DbSet<SignUpMailLog> SignUpMailLogs { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             base.OnModelCreating(modelBuilder);
             modelBuilder.AddAppKitRefreshTokens<User>();
+            modelBuilder.AddAppKitAccountConsents<User>();
             modelBuilder.AddAppKitLegalPages();
 
             modelBuilder.Entity<UserProfile>()

@@ -124,7 +124,7 @@ public class UserControllerTests : ControllerTestBase
     {
         Id = id, UserName = "userone", Email = "user@test.com",
         FirstName = "First", LastName = "Last", PhoneNumber = "47900000000",
-        EmailConfirmed = true, TermsAcceptedIp = "203.0.113.7", PasswordHash = "hashed-secret"
+        EmailConfirmed = true, PasswordHash = "hashed-secret"
     };
 
     [Fact]
@@ -339,6 +339,30 @@ public class UserControllerTests : ControllerTestBase
 
         Assert.IsType<OkObjectResult>(result);
         Assert.False(db.UserProfiles.Single().EmailNotificationsEnabled);
+    }
+
+    [Fact]
+    public async Task ExportData_HoldsTheUsersConsentRows_InTheOrderTheyWereAccepted()
+    {
+        using var db = CreateDbContext();
+        var at = new DateTime(2026, 5, 1, 10, 0, 0, DateTimeKind.Utc);
+        db.UserProfiles.Add(new UserProfile { Id = "user-1", User = MakeDbUser() });
+        db.AccountConsents.AddRange(
+            new AccountConsent { UserId = "user-1", Document = "terms", Version = "v2", Locale = "en", AcceptedAt = at.AddDays(30), Source = "reaccept", Ip = "203.0.113.0" },
+            new AccountConsent { UserId = "user-1", Document = "terms", Version = "v1", Locale = "en", AcceptedAt = at, Source = "migration", Ip = "198.51.100.0" },
+            new AccountConsent { UserId = "user-2", Document = "terms", Version = "v1", Locale = "en", AcceptedAt = at, Source = "register" });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        MockUserManager.Setup(m => m.FindByIdAsync("user-1")).ReturnsAsync(MakeDbUser());
+
+        var result = Assert.IsType<OkObjectResult>(await CreateUserController(db).ExportData("user-1"));
+        var json = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+        var rows = json.RootElement.GetProperty("Consents").EnumerateArray().ToList();
+
+        Assert.Equal(new (string?, string?, string?)[] { ("v1", "migration", "198.51.100.0"), ("v2", "reaccept", "203.0.113.0") },
+            rows.Select(r => (r.GetProperty("Version").GetString(), r.GetProperty("Source").GetString(), r.GetProperty("Ip").GetString())));
+        Assert.Equal(new[] { "AcceptedAt", "Document", "Ip", "Locale", "Source", "Version" }, rows[0].EnumerateObject().Select(p => p.Name).OrderBy(n => n));
+        var account = json.RootElement.GetProperty("Account");
+        Assert.False(account.TryGetProperty("TermsAcceptedAt", out _));
     }
 
     [Fact]

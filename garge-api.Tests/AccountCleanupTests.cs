@@ -24,14 +24,14 @@ public class AccountCleanupTests : ControllerTestBase
     private static User MakeDbUser(string id = "user-1") => new()
     {
         Id = id, UserName = "userone", Email = "user@test.com",
-        FirstName = "First", LastName = "Last", TermsAcceptedIp = "203.0.113.7"
+        FirstName = "First", LastName = "Last"
     };
 
     private static AccountDataEraser Eraser(ApplicationDbContext db) =>
         new(db, new AnonymizationService(db, NullLogger<AnonymizationService>.Instance), new Mock<IDeviceOwnershipService>().Object);
 
     [Fact]
-    public async Task Erasing_clears_the_terms_ip_and_keeps_orders()
+    public async Task Erasing_keeps_orders()
     {
         using var db = CreateDbContext();
         var user = MakeDbUser();
@@ -41,7 +41,6 @@ public class AccountCleanupTests : ControllerTestBase
         await Eraser(db).EraseAsync(user, TestContext.Current.CancellationToken);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        Assert.Null(user.TermsAcceptedIp);
         Assert.Equal(OrderStatus.Paid, Assert.Single(db.Orders).Status);
     }
 

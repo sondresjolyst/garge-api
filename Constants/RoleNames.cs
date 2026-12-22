@@ -4,6 +4,7 @@ namespace garge_api.Constants
     {
         // Canonical role names. These are the values seeded into Identity and issued in JWTs,
         // so [Authorize(Roles = ...)] and IsInAnyRole(...) checks must use these exact strings.
+        public const string Default = "Default";
         public const string Admin = "Admin";
         public const string SensorAdmin = "SensorAdmin";
         public const string SwitchAdmin = "SwitchAdmin";
@@ -13,7 +14,7 @@ namespace garge_api.Constants
 
         public static readonly string[] AllRoles =
         {
-            "Default", "Electricity",
+            Default, "Electricity",
             "Admin", "SensorAdmin", "MqttAdmin", "AutomationAdmin", "SwitchAdmin",
             "ComplimentaryUser", "DeviceBridge", GargeSecurity
         };
@@ -26,7 +27,7 @@ namespace garge_api.Constants
 
         public static readonly Dictionary<string, string[]> RolePermissions = new()
         {
-            { "Default", new string[] { PermissionNames.Electricity } },
+            { Default, new string[] { PermissionNames.Electricity } },
             { GargeSecurity, new string[] { PermissionNames.GargeSecurity } },
         };
 

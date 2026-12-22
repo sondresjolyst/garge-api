@@ -292,6 +292,12 @@ namespace garge_api.Controllers
                 .Select(n => new { n.SensorId, n.Kind, n.NotifiedAt, n.ResolvedAt })
                 .ToListAsync();
 
+            var consents = await _context.AccountConsents
+                .Where(c => c.UserId == id)
+                .OrderBy(c => c.AcceptedAt).ThenBy(c => c.Id)
+                .Select(c => new { c.Document, c.Version, c.Locale, c.AcceptedAt, c.Source, c.Ip })
+                .ToListAsync();
+
             var export = new
             {
                 ExportedAt = DateTime.UtcNow,
@@ -303,9 +309,6 @@ namespace garge_api.Controllers
                     EmailConfirmed = user?.EmailConfirmed,
                     PhoneNumber = user?.PhoneNumber,
                     CreatedAt = user?.CreatedAt,
-                    TermsAcceptedAt = user?.TermsAcceptedAt,
-                    TermsVersion = user?.TermsVersion,
-                    TermsAcceptedIp = user?.TermsAcceptedIp,
                     profile.PriceZone,
                     profile.PushNotificationsEnabled,
                     profile.EmailNotificationsEnabled,
@@ -442,7 +445,8 @@ namespace garge_api.Controllers
                 }),
                 Invoices = invoices,
                 PushSubscriptions = pushSubscriptions,
-                OfflineNotifications = offlineNotifications
+                OfflineNotifications = offlineNotifications,
+                Consents = consents
             };
 
             _logger.LogInformation("Data exported for user {UserId}", LogSanitizer.Sanitize(id));

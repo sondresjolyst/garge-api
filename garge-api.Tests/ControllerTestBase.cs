@@ -30,7 +30,6 @@ public abstract class ControllerTestBase
     protected Mock<UserManager<User>> MockUserManager { get; }
     protected Mock<SignInManager<User>> MockSignInManager { get; }
     protected Mock<IEmailService> MockEmailService { get; } = new();
-    protected Mock<IVerificationEmails<User>> MockVerificationEmails { get; } = new();
     protected Mock<IMapper> MockMapper { get; } = new();
 
     /// <summary>
@@ -68,13 +67,6 @@ public abstract class ControllerTestBase
             .UseInMemoryDatabase(name ?? Guid.NewGuid().ToString())
             .ConfigureWarnings(w => w.Ignore(Microsoft.EntityFrameworkCore.Diagnostics.InMemoryEventId.TransactionIgnoredWarning))
             .Options);
-
-    protected AuthController CreateAuthController(ApplicationDbContext? db = null)
-    {
-        db ??= CreateDbContext();
-        return new(MockUserManager.Object,
-            db, MockVerificationEmails.Object, MockMapper.Object, NullLogger<AuthController>.Instance);
-    }
 
     protected static AutomationController CreateAutomationController(
         ApplicationDbContext db, string userId = "user-1", bool isAdmin = false, ISecurityModeService? security = null)
