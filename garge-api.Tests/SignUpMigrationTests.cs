@@ -41,7 +41,9 @@ public class SignUpMigrationTests
                     ('without', 'without', 'WITHOUT', 'o@example.com', 'O@EXAMPLE.COM', true, false, false, true, 0, 'O', 'O', 0, 0, now(), false,
                      NULL, NULL, NULL),
                     ('deleted', 'deleted', 'DELETED', 'd@example.com', 'D@EXAMPLE.COM', false, false, false, true, 0, 'Deleted', 'User', 0, 0, now(), true,
-                     '2026-03-01 10:00:00+00', 'v-old', NULL);
+                     '2026-03-01 10:00:00+00', 'v-old', '192.0.2.0'),
+                    ('noversion', 'noversion', 'NOVERSION', 'n@example.com', 'N@EXAMPLE.COM', true, false, false, true, 0, 'N', 'N', 0, 0, now(), false,
+                     '2026-02-01 10:00:00+00', NULL, NULL);
                 """);
 
             await migrator.MigrateAsync(SignUp, cancellationToken: Ct);
@@ -54,6 +56,8 @@ public class SignUpMigrationTests
             [
                 "deleted|age|16|-|2026-03-01 10:00|migration|-",
                 "deleted|terms|v-old|-|2026-03-01 10:00|migration|-",
+                "noversion|age|16|en|2026-02-01 10:00|migration|-",
+                "noversion|terms|unversioned|en|2026-02-01 10:00|migration|-",
                 "with|age|16|en|2026-05-01 10:00|migration|203.0.113.0",
                 "with|terms|2026-04-01T08:00:00.000000Z|en|2026-05-01 10:00|migration|203.0.113.0",
             ], rows);
@@ -76,6 +80,7 @@ public class SignUpMigrationTests
             Assert.Equal(
             [
                 "deleted|2026-03-01 10:00|v-old|-",
+                "noversion|2026-02-01 10:00|-|-",
                 "with|2026-06-02 10:00|2026-06-01T08:00:00.000000Z|198.51.100.0",
                 "without|-|-|-",
             ], await RowsAsync(sql, """
@@ -84,7 +89,39 @@ public class SignUpMigrationTests
                 """));
 
             await migrator.MigrateAsync(SignUp, cancellationToken: Ct);
-            Assert.Equal(4, (await RowsAsync(sql, """SELECT "Id" FROM "AccountConsents";""")).Count);
+            Assert.Equal(6, (await RowsAsync(sql, """SELECT "Id" FROM "AccountConsents";""")).Count);
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync(Ct);
+        }
+    }
+
+    [Fact]
+    public async Task Up_StopsWithAClearMessage_WhenTwoAccountsShareAnEmail()
+    {
+        Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "GARGE_TEST_POSTGRES is not set.");
+        var connection = new NpgsqlConnectionStringBuilder(ConnectionString) { Database = "garge_signup_dup_" + Guid.NewGuid().ToString("N") }.ConnectionString;
+        await using var db = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options);
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(Before, cancellationToken: Ct);
+        try
+        {
+            await using var sql = new NpgsqlConnection(connection);
+            await sql.OpenAsync(Ct);
+            await ExecuteAsync(sql, """
+                INSERT INTO "AspNetUsers" ("Id", "UserName", "NormalizedUserName", "Email", "NormalizedEmail", "EmailConfirmed",
+                    "PhoneNumberConfirmed", "TwoFactorEnabled", "LockoutEnabled", "AccessFailedCount", "FirstName", "LastName",
+                    "EmailVerificationAttempts", "PasswordResetAttempts", "CreatedAt", "IsDeleted")
+                VALUES
+                    ('a', 'a', 'A', 'same@example.com', 'SAME@EXAMPLE.COM', true, false, false, true, 0, 'A', 'A', 0, 0, now(), false),
+                    ('b', 'b', 'B', 'Same@example.com', 'SAME@EXAMPLE.COM', true, false, false, true, 0, 'B', 'B', 0, 0, now(), false);
+                """);
+
+            var e = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(SignUp, cancellationToken: Ct));
+
+            Assert.Contains("one account per email", e.MessageText);
+            Assert.Equal(["0"], await RowsAsync(sql, """SELECT count(*) FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261222095642_AppKitSignUp';"""));
         }
         finally
         {

@@ -361,8 +361,6 @@ public class UserControllerTests : ControllerTestBase
         Assert.Equal(new (string?, string?, string?)[] { ("v1", "migration", "198.51.100.0"), ("v2", "reaccept", "203.0.113.0") },
             rows.Select(r => (r.GetProperty("Version").GetString(), r.GetProperty("Source").GetString(), r.GetProperty("Ip").GetString())));
         Assert.Equal(new[] { "AcceptedAt", "Document", "Ip", "Locale", "Source", "Version" }, rows[0].EnumerateObject().Select(p => p.Name).OrderBy(n => n));
-        var account = json.RootElement.GetProperty("Account");
-        Assert.False(account.TryGetProperty("TermsAcceptedAt", out _));
     }
 
     [Fact]

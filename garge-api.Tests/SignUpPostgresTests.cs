@@ -32,14 +32,20 @@ public class SignUpPostgresTests
 
     private sealed class NoEmails : IRegistrationEmails<User>
     {
+        public int Reminders;
         public Task SendVerificationAsync(User user, string code, string? locale, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SendAlreadyRegisteredAsync(User user, string? locale, CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task SendRemovalReminderAsync(User user, string code, DateTime removalAt, string? locale, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task SendRemovalReminderAsync(User user, string code, DateTime removalAt, string? locale, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Reminders);
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class App(IHost host, string connection) : IAsyncDisposable
     {
         public HttpClient Client { get; } = host.GetTestClient();
+        public NoEmails Emails => (NoEmails)host.Services.GetRequiredService<IRegistrationEmails<User>>();
         public IServiceProvider Services => host.Services;
 
         public async ValueTask DisposeAsync()
@@ -54,7 +60,7 @@ public class SignUpPostgresTests
     private static ApplicationDbContext NewDb(string connection) =>
         new(new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(connection).Options);
 
-    private static async Task<App> StartAsync()
+    private static async Task<App> StartAsync(Func<ApplicationDbContext, Task>? seed = null)
     {
         var connection = new NpgsqlConnectionStringBuilder(ConnectionString) { Database = "garge_signup_" + Guid.NewGuid().ToString("N") }.ConnectionString;
         await using (var db = NewDb(connection))
@@ -63,6 +69,8 @@ public class SignUpPostgresTests
             db.Roles.Add(new IdentityRole(RoleNames.Default) { NormalizedName = RoleNames.Default.ToUpperInvariant() });
             db.LegalPages.Add(new LegalPage { Key = "terms", Locale = "en", Title = "Terms of Service", BodyMarkdown = "x", UpdatedAt = TermsSavedAt });
             await db.SaveChangesAsync(Ct);
+            if (seed is not null)
+                await seed(db);
         }
 
         var host = new HostBuilder()
@@ -80,7 +88,7 @@ public class SignUpPostgresTests
                     s.AddAuthorization();
                     s.AddRouting();
                     s.AddGargeSignUp();
-                    s.AddSingleton<IRegistrationEmails<User>, NoEmails>();
+                    s.AddSingleton<IRegistrationEmails<User>>(new NoEmails());
                 })
                 .Configure(app =>
                 {
@@ -167,5 +175,36 @@ public class SignUpPostgresTests
         var consents = await InDbAsync(app, db => db.AccountConsents.ToListAsync(Ct));
         Assert.Equal(2, consents.Count);
         Assert.All(consents, c => Assert.Equal(((string?)null, (string?)null), (c.Ip, c.Locale)));
+    }
+
+    [Fact]
+    public async Task Startup_RemovesNoUnverifiedAccount_AndSendsNoReminder()
+    {
+        Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "GARGE_TEST_POSTGRES is not set.");
+        var now = DateTime.UtcNow;
+        await using var app = await StartAsync(async db =>
+        {
+            // Unverified sign-ups past the 30 days, one with an order, and one inside the reminder window.
+            foreach (var (id, age) in new[] { ("old-with-order", 40), ("old", 40), ("reminder-due", 20) })
+            {
+                db.Users.Add(new User
+                {
+                    Id = id, UserName = id, NormalizedUserName = id.ToUpperInvariant(), Email = $"{id}@example.com",
+                    NormalizedEmail = $"{id}@EXAMPLE.COM", FirstName = "F", LastName = "L", SecurityStamp = id, CreatedAt = now.AddDays(-age),
+                });
+                db.AccountConsents.Add(new AccountConsent { UserId = id, Document = "terms", Version = TermsVersion, AcceptedAt = now.AddDays(-age), Source = "register" });
+            }
+            db.Orders.Add(new garge_api.Models.Shop.Order { UserId = "old-with-order", VippsOrderId = "garge-order-1", TotalInOre = 9900 });
+            await db.SaveChangesAsync(Ct);
+        });
+
+        // The cleanup would run its first pass at startup. Give it time to finish if it ran.
+        await Task.Delay(TimeSpan.FromSeconds(5), Ct);
+
+        var users = await InDbAsync(app, db => db.Users.Select(u => new { u.Id, u.IsDeleted, u.RemovalReminderSentAt }).OrderBy(u => u.Id).ToListAsync(Ct));
+        Assert.Equal(["old", "old-with-order", "reminder-due"], users.Select(u => u.Id));
+        Assert.All(users, u => Assert.Equal((false, (DateTime?)null), (u.IsDeleted, u.RemovalReminderSentAt)));
+        Assert.Equal(1, await InDbAsync(app, db => db.Orders.CountAsync(Ct)));
+        Assert.Equal(0, app.Emails.Reminders);
     }
 }

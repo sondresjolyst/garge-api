@@ -29,7 +29,6 @@ public class SignUpTests : ControllerTestBase
     {
         var o = Options();
 
-        Assert.Equal("Default", o.Role);
         Assert.Equal(RoleNames.Default, o.Role);
         Assert.Equal(16, o.MinimumAge);
         Assert.Equal("terms", o.TermsDocument);
@@ -38,6 +37,7 @@ public class SignUpTests : ControllerTestBase
         Assert.Equal(3, o.MinUserNameLength);
         Assert.Equal(64, o.MaxUserNameLength);
         Assert.True(o.RecordTruncatedIp);
+        Assert.False(o.RunCleanupInBackground);
         Assert.Equal(TimeSpan.FromDays(30), o.UnverifiedLifetime);
     }
 

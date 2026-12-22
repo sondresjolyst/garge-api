@@ -18,11 +18,12 @@ namespace garge_api.Services
             o.MinimumAge = 16;
             o.TermsDocument = LegalSeedText.TermsKey;
             o.RequireNames = true;
-            o.AllowUserName = true;
             o.RequireUserName = true;
             o.MinUserNameLength = 3;
             o.MaxUserNameLength = 64;
             o.RecordTruncatedIp = true;
+            // Off, so no unverified account is removed and no removal reminder is sent.
+            o.RunCleanupInBackground = false;
         }
 
         /// <summary>Registers the sign-up, the profile handler and the terms version source.</summary>

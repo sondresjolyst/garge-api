@@ -17,17 +17,28 @@ public partial class AppKitSignUp : Migration
     private const string CopyTermsSql = """
         INSERT INTO "AccountConsents" ("UserId", "Document", "Version", "Locale", "AcceptedAt", "Source", "Ip")
         SELECT u."Id", d."Document", CASE WHEN d."Document" = 'age' THEN '16' ELSE COALESCE(u."TermsVersion", 'unversioned') END,
-               CASE WHEN u."IsDeleted" THEN NULL ELSE 'en' END, u."TermsAcceptedAt", 'migration', u."TermsAcceptedIp"
+               CASE WHEN u."IsDeleted" THEN NULL ELSE 'en' END, u."TermsAcceptedAt", 'migration',
+               CASE WHEN u."IsDeleted" THEN NULL ELSE u."TermsAcceptedIp" END
         FROM "AspNetUsers" u
         CROSS JOIN (VALUES ('terms'), ('age')) AS d ("Document")
         WHERE u."TermsAcceptedAt" IS NOT NULL
         ORDER BY u."TermsAcceptedAt", u."Id", d."Document" DESC;
         """;
 
+    /// <summary>Stops the migration with a clear message when two accounts share one email.</summary>
+    private const string NoDuplicateEmailsSql = """
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM "AspNetUsers" WHERE "NormalizedEmail" IS NOT NULL GROUP BY "NormalizedEmail" HAVING count(*) > 1) THEN
+                RAISE EXCEPTION 'AppKitSignUp needs one account per email. Merge or remove the accounts that share a NormalizedEmail, then run the migration again.';
+            END IF;
+        END $$;
+        """;
+
     /// <summary>The latest terms row of each user back on the user.</summary>
     private const string CopyTermsBackSql = """
         UPDATE "AspNetUsers" u
-        SET "TermsAcceptedAt" = c."AcceptedAt", "TermsVersion" = LEFT(c."Version", 40), "TermsAcceptedIp" = c."Ip"
+        SET "TermsAcceptedAt" = c."AcceptedAt", "TermsVersion" = NULLIF(LEFT(c."Version", 40), 'unversioned'), "TermsAcceptedIp" = c."Ip"
         FROM (
             SELECT DISTINCT ON ("UserId") "UserId", "AcceptedAt", "Version", "Ip"
             FROM "AccountConsents"
@@ -133,6 +144,8 @@ public partial class AppKitSignUp : Migration
             nullable: true);
 
         migrationBuilder.Sql(CopyTermsSql);
+
+        migrationBuilder.Sql(NoDuplicateEmailsSql);
 
         migrationBuilder.DropIndex(
             name: "EmailIndex",
