@@ -4,7 +4,6 @@ using garge_api.Services;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using SjolystInnovation.AppKit.Auth;
 using SjolystInnovation.AppKit.SiteSettings;
@@ -12,7 +11,7 @@ using Xunit;
 
 namespace garge_api.Tests;
 
-/// <summary>Garge's parts of the AppKit.Auth sign-up: the options, the profile row and the terms version.</summary>
+/// <summary>Garge's parts of the AppKit.Auth sign-up: the options and the terms version.</summary>
 public class SignUpTests : ControllerTestBase
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -49,23 +48,6 @@ public class SignUpTests : ControllerTestBase
         Assert.Equal(("ada@example.com", "Ada", "Lovelace"), (user.Email, user.FirstName, user.LastName));
     }
 
-    [Fact]
-    public async Task Profile_IsAddedWithTheDefaults_AndLeftForTheSignUpToSave()
-    {
-        using var db = CreateDbContext();
-        var user = new User { Id = "new-user", FirstName = "Ada", LastName = "Lovelace" };
-
-        await new SignUpProfile(db).OnRegisteringAsync(user, new AppKitRegistration("ada@example.com", "ada", "Ada", "Lovelace", null), Ct);
-
-        var entry = Assert.Single(db.ChangeTracker.Entries<UserProfile>());
-        Assert.Equal(EntityState.Added, entry.State);
-        var profile = entry.Entity;
-        Assert.Equal("new-user", profile.Id);
-        Assert.Same(user, profile.User);
-        Assert.Equal(("NO2", false, true, 4),
-            (profile.PriceZone, profile.PushNotificationsEnabled, profile.EmailNotificationsEnabled, profile.OfflineAlertThresholdHours));
-    }
-
     [Theory]
     [InlineData("en")]
     [InlineData("nb")]
@@ -92,11 +74,10 @@ public class SignUpTests : ControllerTestBase
     }
 
     [Fact]
-    public void Services_HoldTheProfileHandler_AndTheVersionSource()
+    public void Services_HoldTheVersionSource()
     {
         var services = new ServiceCollection().AddGargeSignUp();
 
-        Assert.Contains(services, d => d.ServiceType == typeof(IRegistrationHandler<User>) && d.ImplementationType == typeof(SignUpProfile));
         Assert.Contains(services, d => d.ServiceType == typeof(IConsentVersionSource) && d.ImplementationType == typeof(LegalVersionSource));
     }
 

@@ -16,7 +16,7 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261222095642_AppKitSignUp";
+    public override string LastMigrationId => "20261222223818_BackfillUserProfiles";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -2431,7 +2431,7 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
         modelBuilder.Entity("UserProfile", b =>
             {
                 b.HasOne("User", "User")
-                    .WithOne()
+                    .WithOne("Profile")
                     .HasForeignKey("UserProfile", "Id")
                     .OnDelete(DeleteBehavior.Cascade)
                     .IsRequired();
@@ -2860,6 +2860,11 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("Switch");
 
                 b.Navigation("User");
+            });
+
+        modelBuilder.Entity("User", b =>
+            {
+                b.Navigation("Profile");
             });
 
         modelBuilder.Entity("garge_api.Models.Group.Group", b =>

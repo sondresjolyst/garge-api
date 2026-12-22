@@ -86,7 +86,7 @@ namespace garge_api.Models
 
             modelBuilder.Entity<UserProfile>()
                 .HasOne(up => up.User)
-                .WithOne()
+                .WithOne(u => u.Profile)
                 .HasForeignKey<UserProfile>(up => up.Id);
 
             modelBuilder.Entity<RolePermission>()

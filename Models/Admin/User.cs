@@ -30,4 +30,17 @@ public class User : IdentityUser, IPasswordResetUser, IEmailVerificationUser, IA
     /// legitimate interest, so a returning seasonal user still has their year-over-year data.
     /// </summary>
     public DateTime? DataRetentionOptOutAt { get; set; }
+
+    /// <summary>The user's profile. Null when it was not loaded.</summary>
+    public UserProfile? Profile { get; set; }
+
+    /// <summary>
+    /// Attaches a profile with the defaults, so the save that creates the user creates the profile too. Every new user goes
+    /// through this, whether they sign up or an admin creates them.
+    /// </summary>
+    public User WithDefaultProfile()
+    {
+        Profile = new UserProfile { Id = Id, User = this };
+        return this;
+    }
 }
