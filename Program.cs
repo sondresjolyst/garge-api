@@ -308,11 +308,7 @@ namespace garge_api
             app.MapAppKitDailyStats<ApplicationDbContext, DailyStatSnapshot>(StatsHistoryEndpoint.Prefix, StatsHistoryEndpoint.Configure);
             app.MapAppKitAuth<User, ApplicationDbContext>(configure: o => o.IsActive = u => !u.IsDeleted);
             app.MapGargeSignUp();
-            app.MapAppKitUserAdmin<User, ApplicationDbContext>(configure: o =>
-            {
-                o.Roles = RoleNames.AllRoles;
-                o.NewUser = u => new User { FirstName = u.FirstName, LastName = u.LastName };
-            });
+            app.MapAppKitUserAdmin<User, ApplicationDbContext>(configure: UserAdmin.Configure);
             app.MapHub<garge_api.Hubs.DeviceHub>(GargeAuthentication.DeviceHubPath);
             app.MapAppKitHealthChecks();
             app.Run();

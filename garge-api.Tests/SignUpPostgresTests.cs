@@ -138,7 +138,8 @@ public class SignUpPostgresTests
         using (var scope = app.Services.CreateScope())
             Assert.Equal([RoleNames.Default], await scope.ServiceProvider.GetRequiredService<UserManager<User>>().GetRolesAsync(user));
         var profile = await InDbAsync(app, db => db.UserProfiles.SingleAsync(p => p.Id == user.Id, Ct));
-        Assert.Equal(("NO2", true, 4), (profile.PriceZone, profile.EmailNotificationsEnabled, profile.OfflineAlertThresholdHours));
+        Assert.Equal(("NO2", false, true, 4),
+            (profile.PriceZone, profile.PushNotificationsEnabled, profile.EmailNotificationsEnabled, profile.OfflineAlertThresholdHours));
         var consents = await InDbAsync(app, db => db.AccountConsents.Where(c => c.UserId == user.Id).OrderBy(c => c.Document).ToListAsync(Ct));
         Assert.Equal(new[] { ("age", "16"), ("terms", TermsVersion) }, consents.Select(c => (c.Document, c.Version)));
         Assert.All(consents, c => Assert.Equal(("register", "en", "203.0.113.0"), (c.Source, c.Locale, c.Ip)));
