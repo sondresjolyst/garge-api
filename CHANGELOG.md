@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.0](https://github.com/sondresjolyst/garge-api/compare/v2.24.0...v2.25.0) (2026-12-22)
+
+
+### Features
+
+* **auth:** switch sign-up to the AppKit.Auth sign-up ([#610](https://github.com/sondresjolyst/garge-api/issues/610)) ([23d99f2](https://github.com/sondresjolyst/garge-api/commit/23d99f2a114b2b497d5ef465a14befd46858c9ae)), closes [#565](https://github.com/sondresjolyst/garge-api/issues/565)
+
 ## [2.24.0](https://github.com/sondresjolyst/garge-api/compare/v2.23.3...v2.24.0) (2026-12-21)
 
 
