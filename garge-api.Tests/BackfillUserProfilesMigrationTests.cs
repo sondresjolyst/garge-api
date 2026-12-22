@@ -44,10 +44,9 @@ public class BackfillUserProfilesMigrationTests
 
             await migrator.MigrateAsync(Backfill, cancellationToken: Ct);
 
-            var defaults = new User { FirstName = "", LastName = "" }.WithDefaultProfile().Profile!;
             Assert.Equal(
             [
-                $"invited|{defaults.PriceZone}|{defaults.PushNotificationsEnabled}|{defaults.EmailNotificationsEnabled}|{defaults.OfflineAlertThresholdHours}",
+                "invited|NO2|False|True|4",
                 "signed-up|NO4|True|False|12",
             ], await RowsAsync(sql, """
                 SELECT "Id", "PriceZone", "PushNotificationsEnabled", "EmailNotificationsEnabled", "OfflineAlertThresholdHours"
