@@ -46,6 +46,10 @@ namespace garge_api.Services
             db.SensorOfflineNotifications.RemoveRange(db.SensorOfflineNotifications.Where(n => n.UserId == userId));
             db.UserSensors.RemoveRange(db.UserSensors.Where(us => us.UserId == userId));
             db.UserSwitches.RemoveRange(db.UserSwitches.Where(us => us.UserId == userId));
+            // Postgres cascades the join rows, but the rows are removed here too so the in-memory provider matches it.
+            db.GroupSensors.RemoveRange(db.GroupSensors.Where(gs => gs.Group.UserId == userId));
+            db.GroupSwitches.RemoveRange(db.GroupSwitches.Where(gs => gs.Group.UserId == userId));
+            db.Groups.RemoveRange(db.Groups.Where(g => g.UserId == userId));
 
             foreach (var sid in sensorIds) ownership.InvalidateSensor(sid);
             foreach (var sid in switchIds) ownership.InvalidateSwitch(sid);
