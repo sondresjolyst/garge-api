@@ -97,7 +97,7 @@ namespace garge_api
                 o.SetPasswordUrl = $"{frontend}/reset-password";
                 o.VerifyEmailUrl = $"{frontend}/profile";
             });
-            builder.Services.AddAppKitVerificationEmails<User>();
+            builder.Services.AddGargeSignUp();
             builder.Services.AddScoped<IUserRolesChangedHandler<User>, SecurityRoleSync>();
             builder.Services.AddAppKitAccounts<User, ApplicationDbContext>(o => o.AdminRole = RoleNames.Admin);
             builder.Services.AddScoped<IAutomationRuleReconciler, AutomationRuleReconciler>();
@@ -307,6 +307,7 @@ namespace garge_api
             app.MapAppKitEmailStats(EmailStatsEndpoint.Path, EmailStatsEndpoint.Configure);
             app.MapAppKitDailyStats<ApplicationDbContext, DailyStatSnapshot>(StatsHistoryEndpoint.Prefix, StatsHistoryEndpoint.Configure);
             app.MapAppKitAuth<User, ApplicationDbContext>(configure: o => o.IsActive = u => !u.IsDeleted);
+            app.MapGargeSignUp();
             app.MapAppKitUserAdmin<User, ApplicationDbContext>(configure: o =>
             {
                 o.Roles = RoleNames.AllRoles;

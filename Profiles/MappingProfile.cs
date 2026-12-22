@@ -1,6 +1,5 @@
 using Mapster;
 using garge_api.Dtos.Admin;
-using garge_api.Dtos.Auth;
 using garge_api.Dtos.Automation;
 using garge_api.Dtos.Electricity;
 using garge_api.Dtos.Group;
@@ -69,7 +68,6 @@ public class MappingProfile : IRegister
             .Map(d => d.Email, s => s.User.Email)
             .Map(d => d.PhoneNumber, s => s.User.PhoneNumber)
             .Map(d => d.EmailConfirmed, s => s.User.EmailConfirmed);
-        config.NewConfig<RegisterUserDto, User>();
 
         // Subscription plan mappings
         config.NewConfig<Product, ProductResponseDto>()

@@ -2,7 +2,7 @@ using Microsoft.AspNetCore.Identity;
 using System.ComponentModel.DataAnnotations;
 using SjolystInnovation.AppKit.Auth;
 
-public class User : IdentityUser, IPasswordResetUser, IEmailVerificationUser, IAppKitAccount
+public class User : IdentityUser, IPasswordResetUser, IEmailVerificationUser, IAppKitAccount, IRemovalReminderUser
 {
     [Required]
     [MaxLength(50)]
@@ -21,11 +21,7 @@ public class User : IdentityUser, IPasswordResetUser, IEmailVerificationUser, IA
     public bool IsDeleted { get; set; }
     public DateTime? DeletedAt { get; set; }
 
-    public DateTime? TermsAcceptedAt { get; set; }
-    [MaxLength(40)]
-    public string? TermsVersion { get; set; }
-    [MaxLength(45)]
-    public string? TermsAcceptedIp { get; set; }
+    public DateTime? RemovalReminderSentAt { get; set; }
 
     /// <summary>
     /// When set, the user has objected (GDPR Art. 21) to retention of their sensor history after their

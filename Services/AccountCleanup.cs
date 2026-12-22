@@ -12,8 +12,7 @@ namespace garge_api.Services
 {
     /// <summary>
     /// Removes garge's own data for a deleted account inside the deletion transaction: telemetry moves
-    /// to the anonymized ML store, user-owned rows go, subscriptions end, and the IP captured at terms
-    /// acceptance is cleared.
+    /// to the anonymized ML store, user-owned rows go and subscriptions end.
     /// </summary>
     public sealed class AccountDataEraser(ApplicationDbContext db, IAnonymizationService anonymizer, IDeviceOwnershipService ownership)
         : IAccountDataEraser<User>
@@ -60,9 +59,6 @@ namespace garge_api.Services
                 .ToListAsync(cancellationToken);
             foreach (var sub in openSubscriptions)
                 SubscriptionAgreementStops.MarkStopped(sub, now);
-
-            // Not part of the bokføringsloven invoice record, so it has no basis to outlive the account.
-            user.TermsAcceptedIp = null;
         }
     }
 
