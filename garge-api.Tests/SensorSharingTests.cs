@@ -2,6 +2,7 @@ using garge_api.Controllers;
 using garge_api.Dtos.Common;
 using garge_api.Hubs;
 using garge_api.Models;
+using garge_api.Models.Group;
 using garge_api.Models.Mqtt;
 using garge_api.Models.Sensor;
 using garge_api.Models.Switch;
@@ -147,6 +148,22 @@ public class SensorSharingTests : ControllerTestBase
         Assert.IsType<OkObjectResult>(result);
         Assert.DoesNotContain(db.UserSensors, us => us.UserId == "viewer" && us.SensorId == 1);
         Assert.NotNull(db.SensorOwnershipPeriods.Single(p => p.UserId == "viewer" && p.SensorId == 1).EndedAt);
+    }
+
+    [Fact]
+    public async Task RevokeShare_TakesTheSensorOutOfTheViewersGroupsOnly()
+    {
+        using var db = CreateDbContext();
+        db.Users.AddRange(MakeUser("owner", "owner@x"), MakeUser("viewer", "viewer@x"));
+        await SeedOwnedSensorAsync(db, "owner");
+        await CreateController(db, "owner").ShareSensor(1, Share("viewer@x"));
+        db.Groups.AddRange(new Group { Id = 1, Name = "Car", UserId = "owner" }, new Group { Id = 2, Name = "Boat", UserId = "viewer" });
+        db.GroupSensors.AddRange(new GroupSensor { GroupId = 1, SensorId = 1 }, new GroupSensor { GroupId = 2, SensorId = 1 });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        await CreateController(db, "owner").RevokeShare(1, "viewer");
+
+        Assert.Equal(1, Assert.Single(db.GroupSensors).GroupId);
     }
 
     [Fact]

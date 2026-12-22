@@ -8,7 +8,7 @@ namespace garge_api.Helpers
     {
         /// <summary>
         /// Removes one user's direct membership and personal rows for a switch: the UserSwitch row, any open ownership
-        /// period (closed now), and their custom name. Does not save changes or invalidate the cache.
+        /// period (closed now), their custom name and the switch's place in their groups. Does not save changes or invalidate the cache.
         /// </summary>
         public static async Task RemoveMemberAsync(ApplicationDbContext db, int switchId, string userId, CancellationToken ct = default)
         {
@@ -21,6 +21,7 @@ namespace garge_api.Helpers
                 period.EndedAt = DateTime.UtcNow;
 
             db.UserSwitchCustomNames.RemoveRange(db.UserSwitchCustomNames.Where(x => x.UserId == userId && x.SwitchId == switchId));
+            db.GroupSwitches.RemoveRange(db.GroupSwitches.Where(gs => gs.Group.UserId == userId && gs.SwitchId == switchId));
         }
     }
 }

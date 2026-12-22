@@ -2,6 +2,7 @@ using garge_api.Controllers;
 using garge_api.Dtos.Common;
 using garge_api.Hubs;
 using garge_api.Models;
+using garge_api.Models.Group;
 using garge_api.Models.Switch;
 using garge_api.Services;
 using Microsoft.AspNetCore.Mvc;
@@ -113,6 +114,22 @@ public class SwitchSharingTests : ControllerTestBase
         Assert.IsType<OkObjectResult>(result);
         Assert.DoesNotContain(db.UserSwitches, us => us.UserId == "viewer" && us.SwitchId == 1);
         Assert.NotNull(db.SwitchOwnershipPeriods.Single(p => p.UserId == "viewer" && p.SwitchId == 1).EndedAt);
+    }
+
+    [Fact]
+    public async Task RevokeSwitchShare_TakesTheSwitchOutOfTheViewersGroupsOnly()
+    {
+        using var db = CreateDbContext();
+        db.Users.AddRange(MakeUser("owner", "owner@x"), MakeUser("viewer", "viewer@x"));
+        await SeedOwnedSwitchAsync(db, "owner");
+        await CreateController(db, "owner").ShareSwitch(1, Share("viewer@x"));
+        db.Groups.AddRange(new Group { Id = 1, Name = "Car", UserId = "owner" }, new Group { Id = 2, Name = "Boat", UserId = "viewer" });
+        db.GroupSwitches.AddRange(new GroupSwitch { GroupId = 1, SwitchId = 1 }, new GroupSwitch { GroupId = 2, SwitchId = 1 });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        await CreateController(db, "owner").RevokeSwitchShare(1, "viewer");
+
+        Assert.Equal(1, Assert.Single(db.GroupSwitches).GroupId);
     }
 
     [Fact]

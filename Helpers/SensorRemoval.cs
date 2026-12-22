@@ -13,7 +13,7 @@ namespace garge_api.Helpers
         /// <summary>
         /// Removes one user's membership and personal rows for a sensor: the UserSensor row, any open ownership
         /// period (closed now), and their custom name, voltage thresholds, Garge Security setting, activities,
-        /// photos and offline notifications. Does not save changes or invalidate the cache.
+        /// photos, offline notifications and the sensor's place in their groups. Does not save changes or invalidate the cache.
         /// </summary>
         public static async Task RemoveMemberAsync(ApplicationDbContext db, int sensorId, string userId, CancellationToken ct = default)
         {
@@ -31,6 +31,7 @@ namespace garge_api.Helpers
             db.SensorActivities.RemoveRange(db.SensorActivities.Where(a => a.UserId == userId && a.SensorId == sensorId));
             db.SensorPhotos.RemoveRange(db.SensorPhotos.Where(p => p.UserId == userId && p.SensorId == sensorId));
             db.SensorOfflineNotifications.RemoveRange(db.SensorOfflineNotifications.Where(n => n.UserId == userId && n.SensorId == sensorId));
+            db.GroupSensors.RemoveRange(db.GroupSensors.Where(gs => gs.Group.UserId == userId && gs.SensorId == sensorId));
         }
 
         /// <summary>
