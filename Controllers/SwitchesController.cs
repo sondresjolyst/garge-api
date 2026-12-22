@@ -111,8 +111,8 @@ namespace garge_api.Controllers
         }
 
         /// <summary>
-        /// Removes one user's direct membership and personal rows for a switch: the UserSwitch row, any
-        /// open ownership period (closed now), and their custom name. Does not save changes or invalidate the cache.
+        /// Removes one user's direct membership and personal rows for a switch through <see cref="SwitchRemoval.RemoveMemberAsync"/>.
+        /// Does not save changes or invalidate the cache.
         /// </summary>
         private Task CleanUserSwitchDataAsync(int switchId, string userId)
             => SwitchRemoval.RemoveMemberAsync(_context, switchId, userId);
