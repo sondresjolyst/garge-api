@@ -1,10 +1,12 @@
 using garge_api.Helpers;
 using garge_api.Hubs;
 using garge_api.Models;
+using garge_api.Models.Group;
 using garge_api.Models.Push;
 using garge_api.Models.Sensor;
 using garge_api.Models.Shop;
 using garge_api.Models.Subscription;
+using garge_api.Models.Switch;
 using garge_api.Services;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.SignalR;
@@ -57,6 +59,29 @@ public class AccountCleanupTests : ControllerTestBase
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal("someone-else", Assert.Single(db.PushSubscriptions).UserId);
+    }
+
+    [Fact]
+    public async Task Erasing_removes_the_user_groups_with_their_sensors_and_switches()
+    {
+        using var db = CreateDbContext();
+        var user = MakeDbUser();
+        db.Sensors.Add(new Sensor { Id = 1, Name = "garge_volt", Type = "voltage", Role = "sensor", RegistrationCode = "rc", DefaultName = "Battery", ParentName = "gw" });
+        db.Switches.Add(new Switch { Id = 1, Name = "garge_socket", Type = "socket", Role = "switch" });
+        db.Groups.AddRange(
+            new Group { Id = 1, Name = "Car", UserId = user.Id },
+            new Group { Id = 2, Name = "Boat", UserId = "someone-else" });
+        db.GroupSensors.AddRange(new GroupSensor { GroupId = 1, SensorId = 1 }, new GroupSensor { GroupId = 2, SensorId = 1 });
+        db.GroupSwitches.AddRange(new GroupSwitch { GroupId = 1, SwitchId = 1 }, new GroupSwitch { GroupId = 2, SwitchId = 1 });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        db.ChangeTracker.Clear();
+
+        await Eraser(db).EraseAsync(user, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, Assert.Single(db.Groups).Id);
+        Assert.Equal(2, Assert.Single(db.GroupSensors).GroupId);
+        Assert.Equal(2, Assert.Single(db.GroupSwitches).GroupId);
     }
 
     [Fact]
