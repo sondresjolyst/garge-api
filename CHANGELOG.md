@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.25.1](https://github.com/sondresjolyst/garge-api/compare/v2.25.0...v2.25.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **account:** remove a user's groups on deletion ([#614](https://github.com/sondresjolyst/garge-api/issues/614)) ([6891b5a](https://github.com/sondresjolyst/garge-api/commit/6891b5ab3ac548eee5d305e3e1c1b4022fad04af)), closes [#612](https://github.com/sondresjolyst/garge-api/issues/612)
+* **groups:** remove a device from the user's groups when they lose it ([#617](https://github.com/sondresjolyst/garge-api/issues/617)) ([99320b7](https://github.com/sondresjolyst/garge-api/commit/99320b7412b9629397e34ab7decf051c5ce4b5bd)), closes [#615](https://github.com/sondresjolyst/garge-api/issues/615)
+* **migrations:** run covering index statements as one operation ([#619](https://github.com/sondresjolyst/garge-api/issues/619)) ([5e1d1c0](https://github.com/sondresjolyst/garge-api/commit/5e1d1c0290167cac09db8947e1a9ff825f8d821d)), closes [#536](https://github.com/sondresjolyst/garge-api/issues/536)
+* **users:** give admin-created users a profile ([#616](https://github.com/sondresjolyst/garge-api/issues/616)) ([98e7535](https://github.com/sondresjolyst/garge-api/commit/98e753589a18350d8c17ce27014548d65d901c2e)), closes [#611](https://github.com/sondresjolyst/garge-api/issues/611)
+
 ## [2.25.0](https://github.com/sondresjolyst/garge-api/compare/v2.24.0...v2.25.0) (2026-12-22)
 
 
