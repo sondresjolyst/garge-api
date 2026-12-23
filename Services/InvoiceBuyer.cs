@@ -12,27 +12,30 @@ namespace garge_api.Services
 
         /// <summary>
         /// The buyer as the account says now. A deleted account's name and email are placeholders, so they are left
-        /// out.
+        /// out, and the name the sale kept when the account was deleted is used instead.
         /// </summary>
-        public static InvoiceBuyer Live(User? user, string? address) =>
+        public static InvoiceBuyer Live(User? user, string? address, string? keptName = null) =>
             user is null or { IsDeleted: true }
-                ? new(null, null, address)
+                ? new(keptName, null, address)
                 : new($"{user.FirstName} {user.LastName}", user.Email, address);
+
+        public static InvoiceBuyer Live(Order order) => Live(order.User, order.ShippingAddress, order.BuyerName);
+
+        public static InvoiceBuyer Live(Models.Subscription.Subscription subscription) =>
+            Live(subscription.User, subscription.BillingAddress ?? subscription.BuyerAddress, subscription.BuyerName);
 
         /// <summary>
         /// The buyer kept on the document. A field that was not kept, on a document issued before the snapshot,
         /// comes from the account as it is now.
         /// </summary>
-        public static InvoiceBuyer Of(Invoice invoice, User? user, string? liveAddress)
-        {
-            var live = Live(user, liveAddress);
-            return new(invoice.BuyerName ?? live.Name, invoice.BuyerEmail ?? live.Email, invoice.BuyerAddress ?? live.Address);
-        }
+        public static InvoiceBuyer Of(Invoice invoice, InvoiceBuyer live) =>
+            new(invoice.BuyerName ?? live.Name, invoice.BuyerEmail ?? live.Email, invoice.BuyerAddress ?? live.Address);
 
         /// <summary>The buyer of an order or subscription charge invoice, loaded with its order or subscription.</summary>
         public static InvoiceBuyer Of(Invoice invoice) =>
-            Of(invoice, invoice.Order?.User ?? invoice.Subscription?.User,
-                invoice.Order?.ShippingAddress ?? invoice.Subscription?.BillingAddress);
+            Of(invoice, invoice.Order != null ? Live(invoice.Order)
+                : invoice.Subscription != null ? Live(invoice.Subscription)
+                : Live(null, null));
 
         public void KeepOn(Invoice invoice)
         {

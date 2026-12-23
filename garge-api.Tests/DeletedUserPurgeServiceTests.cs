@@ -230,11 +230,56 @@ public class DeletedUserPurgeServiceTests
         open.ShippedAt = DateTime.UtcNow;
         await db.SaveChangesAsync(Ct);
 
-        Assert.Equal(1, await OrderAddressErasure.SweepAsync(db, Ct));
+        Assert.Equal(1, await DeletedAccountErasure.SweepAsync(db, Ct));
 
         db.ChangeTracker.Clear();
         Assert.Null((await db.Orders.SingleAsync(o => o.Id == open.Id, Ct)).ShippingAddress);
         Assert.Equal("Storgata 1, 0155 Oslo", (await db.Orders.SingleAsync(o => o.Id == otherOpen.Id, Ct)).ShippingAddress);
         Assert.Equal("Kirkegata 2, 0153 Oslo", (await db.Orders.SingleAsync(o => o.Id == live.Id, Ct)).ShippingAddress);
+    }
+
+    [Fact]
+    public void IsRetentionExpired_CountsTheYearOfTheNorwegianDate()
+    {
+        // 31 Dec 23:30 UTC is already 1 January in Norway, so the document belongs to 2021.
+        DateTime[] dates = [new DateTime(2020, 12, 31, 23, 30, 0, DateTimeKind.Utc)];
+
+        Assert.False(DeletedUserPurgeService.IsRetentionExpired(dates, new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc)));
+        // 1 January 2027 00:30 in Norway.
+        Assert.True(DeletedUserPurgeService.IsRetentionExpired(dates, new DateTime(2026, 12, 31, 23, 30, 0, DateTimeKind.Utc)));
+    }
+
+    [Fact]
+    public async Task Sweep_ClearsLateBillingWritesAlways_AndTheBuyerOnceNoChargeCanCome()
+    {
+        using var db = NewDb();
+        AddDeletedUser(db, "gone");
+        AddDeletedUser(db, "live", deleted: false);
+        Subscription Sub(string id, string userId, SubscriptionStatus status, DateTime? stopRequestedAt) => new()
+        {
+            UserId = userId,
+            ProductId = 1,
+            VippsAgreementId = id,
+            Status = status,
+            AgreementStopRequestedAt = stopRequestedAt,
+            BillingAddress = "Written late 1",
+            ConsentIp = "203.0.113.7",
+            BuyerName = "Kari Nordmann",
+            BuyerAddress = "Storgata 1, 0155 Oslo",
+        };
+        db.Subscriptions.AddRange(
+            Sub("agr-stopping", "gone", SubscriptionStatus.Stopped, DateTime.UtcNow),
+            Sub("agr-ended", "gone", SubscriptionStatus.Stopped, null),
+            Sub("agr-live", "live", SubscriptionStatus.Stopped, null));
+        await db.SaveChangesAsync(Ct);
+
+        await DeletedAccountErasure.SweepAsync(db, Ct);
+
+        db.ChangeTracker.Clear();
+        var rows = await db.Subscriptions.OrderBy(s => s.VippsAgreementId)
+            .Select(s => new { s.VippsAgreementId, s.BillingAddress, s.ConsentIp, s.BuyerName, s.BuyerAddress }).ToListAsync(Ct);
+        Assert.Equal(new { VippsAgreementId = "agr-ended", BillingAddress = (string?)null, ConsentIp = (string?)null, BuyerName = (string?)null, BuyerAddress = (string?)null }, rows[0]);
+        Assert.Equal(new { VippsAgreementId = "agr-live", BillingAddress = (string?)"Written late 1", ConsentIp = (string?)"203.0.113.7", BuyerName = (string?)"Kari Nordmann", BuyerAddress = (string?)"Storgata 1, 0155 Oslo" }, rows[1]);
+        Assert.Equal(new { VippsAgreementId = "agr-stopping", BillingAddress = (string?)null, ConsentIp = (string?)null, BuyerName = (string?)"Kari Nordmann", BuyerAddress = (string?)"Storgata 1, 0155 Oslo" }, rows[2]);
     }
 }

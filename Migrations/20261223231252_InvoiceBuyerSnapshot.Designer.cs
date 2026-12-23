@@ -12,7 +12,7 @@ using garge_api.Models;
 namespace garge_api.Migrations;
 
 [DbContext(typeof(ApplicationDbContext))]
-[Migration("20261223221337_InvoiceBuyerSnapshot")]
+[Migration("20261223231252_InvoiceBuyerSnapshot")]
 partial class InvoiceBuyerSnapshot
 {
     /// <inheritdoc />
@@ -1862,6 +1862,10 @@ partial class InvoiceBuyerSnapshot
 
                 NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(id);
 
+                b.Property<string>("BuyerName")
+                    .HasMaxLength(101)
+                    .HasColumnType("character varying(101)");
+
                 b.Property<int>("CapturedInOre")
                     .HasColumnType("integer");
 
@@ -2149,6 +2153,14 @@ partial class InvoiceBuyerSnapshot
                 b.Property<string>("BillingAddress")
                     .HasMaxLength(500)
                     .HasColumnType("character varying(500)");
+
+                b.Property<string>("BuyerAddress")
+                    .HasMaxLength(500)
+                    .HasColumnType("character varying(500)");
+
+                b.Property<string>("BuyerName")
+                    .HasMaxLength(101)
+                    .HasColumnType("character varying(101)");
 
                 b.Property<DateTime?>("ConsentAcceptedAt")
                     .HasColumnType("timestamp with time zone");

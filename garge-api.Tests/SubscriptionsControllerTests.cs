@@ -2237,8 +2237,9 @@ public class SubscriptionsControllerTests : ControllerTestBase
             Assert.Contains("no Vipps agreement id", refused.MessageText);
             Assert.Contains("20261220150000_SubscriptionAgreementIdIndexSkipsEmpty", await db.Database.GetAppliedMigrationsAsync(ct));
 
-            db.Subscriptions.Remove(await db.Subscriptions.FirstAsync(ct));
-            await db.SaveChangesAsync(ct);
+            // The later migrations are already undone, so the row is removed without loading columns they added.
+            var first = await db.Subscriptions.MinAsync(s => s.Id, ct);
+            await db.Subscriptions.Where(s => s.Id == first).ExecuteDeleteAsync(ct);
             await migrator.MigrateAsync("20261220143158_SubscriptionAgreementStopAlerted", cancellationToken: ct);
             Assert.DoesNotContain("20261220150000_SubscriptionAgreementIdIndexSkipsEmpty", await db.Database.GetAppliedMigrationsAsync(ct));
         }

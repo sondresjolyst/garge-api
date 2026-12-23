@@ -58,7 +58,7 @@ namespace garge_api.Services
                     case "AUTHORIZED":
                         // Checked before the status changes, since a finished order of a deleted account has no address
                         // to fill in again.
-                        var addressErased = await OrderAddressErasure.AddressErasedAsync(db, order, cancellationToken);
+                        var addressErased = await DeletedAccountErasure.AddressErasedAsync(db, order, cancellationToken);
                         order.Status = OrderStatus.Reserved;
                         if (!addressErased) await TryPopulateShippingFromVippsAsync(order);
                         break;

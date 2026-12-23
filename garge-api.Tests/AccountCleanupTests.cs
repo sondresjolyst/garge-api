@@ -84,7 +84,7 @@ public class AccountCleanupTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task Erasing_clears_the_consent_ip_and_billing_address_and_keeps_when_consent_was_given()
+    public async Task Erasing_clears_the_consent_ip_and_billing_address_and_keeps_the_buyer_where_a_charge_can_come()
     {
         using var db = CreateDbContext();
         var user = MakeDbUser();
@@ -108,9 +108,12 @@ public class AccountCleanupTests : ControllerTestBase
         await Eraser(db).EraseAsync(user, TestContext.Current.CancellationToken);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var mine = db.Subscriptions.AsNoTracking().Where(s => s.UserId == user.Id).ToList();
+        var mine = db.Subscriptions.AsNoTracking().Where(s => s.UserId == user.Id).OrderBy(s => s.VippsAgreementId).ToList();
         Assert.Equal(2, mine.Count);
         Assert.All(mine, s => Assert.Equal((null, null, consentAt), (s.ConsentIp, s.BillingAddress, s.ConsentAcceptedAt)));
+        // The active one is stopped, and a charge can still be captured until its agreement is stopped in Vipps.
+        Assert.Equal(("agr-active", "First Last", "Storgata 1, 0155 Oslo"), (mine[0].VippsAgreementId, mine[0].BuyerName, mine[0].BuyerAddress));
+        Assert.Equal(("agr-stopped", null, null), (mine[1].VippsAgreementId, mine[1].BuyerName, mine[1].BuyerAddress));
         var others = db.Subscriptions.AsNoTracking().Single(s => s.UserId == "someone-else");
         Assert.Equal(("198.51.100.1", "Kirkegata 2, 0153 Oslo"), (others.ConsentIp, others.BillingAddress));
     }
@@ -141,6 +144,8 @@ public class AccountCleanupTests : ControllerTestBase
 
         var kept = db.Orders.AsNoTracking().Where(o => o.ShippingAddress != null).Select(o => o.Id).OrderBy(id => id).ToList();
         Assert.Equal([5, 6, 7, 8], kept);
+        var named = db.Orders.AsNoTracking().Where(o => o.BuyerName == "First Last").Select(o => o.Id).OrderBy(id => id).ToList();
+        Assert.Equal([5, 6, 7], named);
         var invoice = Assert.Single(db.Invoices.AsNoTracking());
         Assert.Equal(("First Last", address), (invoice.BuyerName, invoice.BuyerAddress));
     }

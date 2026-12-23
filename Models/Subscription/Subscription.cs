@@ -61,6 +61,17 @@ namespace garge_api.Models.Subscription
         [MaxLength(500)]
         public string? BillingAddress { get; set; }
 
+        /// <summary>
+        /// The buyer's name, kept when the account is deleted while a charge can still be captured, so its invoice
+        /// still names the buyer. Cleared once no charge can come.
+        /// </summary>
+        [MaxLength(101)]
+        public string? BuyerName { get; set; }
+
+        /// <summary>The billing address kept with <see cref="BuyerName"/>.</summary>
+        [MaxLength(500)]
+        public string? BuyerAddress { get; set; }
+
         public bool IsTest { get; set; }
 
         /// <summary>Failed charge attempts for the period due at <see cref="NextChargeDate"/>.</summary>

@@ -16,7 +16,7 @@ public class InvoiceBuyerSnapshotMigrationTests
     private static readonly string? ConnectionString = Environment.GetEnvironmentVariable("GARGE_TEST_POSTGRES");
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private const string Before = "20261222223818_BackfillUserProfiles";
-    private const string Snapshot = "20261223221337_InvoiceBuyerSnapshot";
+    private const string Snapshot = "20261223231252_InvoiceBuyerSnapshot";
 
     [Fact]
     public async Task Up_KeepsTheBuyerOnEveryDocument_AndErasesWhatADeletionNowErasesForAccountsDeletedBefore()

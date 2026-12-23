@@ -58,14 +58,14 @@ namespace garge_api.Services
                     OrderId = orderId, AmountInOre = order.TotalInOre, IssuedAt = DateTime.UtcNow, PdfData = [],
                     VatPercentage = order.OrderItems.Select(i => i.VatPercentage).DefaultIfEmpty(0).Max()
                 };
-                InvoiceBuyer.Live(order.User, order.ShippingAddress).KeepOn(invoice);
+                InvoiceBuyer.Live(order).KeepOn(invoice);
                 db.Invoices.Add(invoice);
                 await db.SaveChangesAsync();
             }
 
             if (wasNewRow) await CheckVatThresholdAsync(scope);
 
-            var html = BuildInvoiceHtml(order, InvoiceBuyer.Of(invoice, order.User, order.ShippingAddress), settings, invoice.Id, invoice.IssuedAt);
+            var html = BuildInvoiceHtml(order, InvoiceBuyer.Of(invoice, InvoiceBuyer.Live(order)), settings, invoice.Id, invoice.IssuedAt);
             await RenderAsync(db, invoice, html);
 
             await EmailInvoiceAsync(db, invoice, Recipient(order.User), settings, html);
@@ -139,13 +139,13 @@ namespace garge_api.Services
                     // The capture is the sale, so its date decides the rate however late the webhook is handled.
                     VatPercentage = Pricing.VatPercentFor(settings, occurredAt)
                 };
-                InvoiceBuyer.Live(subscription.User, subscription.BillingAddress).KeepOn(invoice);
+                InvoiceBuyer.Live(subscription).KeepOn(invoice);
                 db.Invoices.Add(invoice);
                 await db.SaveChangesAsync();
                 await CheckVatThresholdAsync(scope);
             }
 
-            var html = BuildSubscriptionInvoiceHtml(subscription, InvoiceBuyer.Of(invoice, subscription.User, subscription.BillingAddress),
+            var html = BuildSubscriptionInvoiceHtml(subscription, InvoiceBuyer.Of(invoice, InvoiceBuyer.Live(subscription)),
                 settings, invoice.Id, invoice.IssuedAt, invoice.AmountInOre, invoice.VatPercentage);
             await RenderAsync(db, invoice, html);
 
@@ -265,11 +265,10 @@ namespace garge_api.Services
                     .ToListAsync(ct);
                 // Sales with refunds that have no credit note yet, such as when making it failed.
                 uncredited = await UncreditedRefundsAsync(db, ct);
-                // Invoices with a PDF whose email Brevo did not accept. A deleted account has nobody to send to.
+                // Invoices with a PDF whose email Brevo did not accept.
                 unsent = await db.Invoices.AsNoTracking()
                     .Where(i => i.PdfData.Length > 0 && i.EmailedAt == null && i.CreditsInvoiceId == null && i.ReplacesInvoiceId == null
-                                && i.IssuedAt >= since && i.IssuedAt <= cutoff
-                                && !(i.Order != null && i.Order.User!.IsDeleted) && !(i.Subscription != null && i.Subscription.User!.IsDeleted))
+                                && i.IssuedAt >= since && i.IssuedAt <= cutoff)
                     .Select(i => i.Id)
                     .ToListAsync(ct);
             }

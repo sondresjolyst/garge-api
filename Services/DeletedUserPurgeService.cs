@@ -44,10 +44,10 @@ namespace garge_api.Services
                         .GetRequiredService<AppKitDailyStats<ApplicationDbContext, DailyStatSnapshot>>()
                         .FreezeMissingDaysAsync(db, stoppingToken);
 
-                    // An order that was still open when its account was deleted loses its address once it is finished.
-                    var cleared = await OrderAddressErasure.SweepAsync(db, stoppingToken);
+                    // An order or subscription of a deleted account loses its buyer and address once no sale can come.
+                    var cleared = await DeletedAccountErasure.SweepAsync(db, stoppingToken);
                     if (cleared > 0)
-                        _logger.LogInformation("Cleared the shipping address of {Count} finished order(s) of deleted users", cleared);
+                        _logger.LogInformation("Cleared the personal data of {Count} order(s) and subscription(s) of deleted users", cleared);
 
                     var orphans = await PurgeOrphanedDocumentsAsync(db, DateTime.UtcNow, stoppingToken);
                     if (orphans > 0)
@@ -116,9 +116,10 @@ namespace garge_api.Services
         internal static bool IsRetentionExpired(IReadOnlyCollection<DateTime> invoiceDates, DateTime now)
         {
             if (invoiceDates.Count == 0) return true;
-            var lastYear = invoiceDates.Max().Year;
+            // The year a document belongs to is the Norwegian date it shows, not the UTC one.
+            var lastYear = LocalTime.Date(invoiceDates.Max()).Year;
             // Retained through 31 Dec of (lastYear + 5); deletable from 1 Jan of (lastYear + 6).
-            return now >= new DateTime(lastYear + 6, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            return LocalTime.Date(now).Year >= lastYear + 6;
         }
 
         /// <summary>

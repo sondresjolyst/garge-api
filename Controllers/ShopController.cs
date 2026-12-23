@@ -387,6 +387,10 @@ namespace garge_api.Controllers
             if (order == null) return NotFound();
             if (order.Status != OrderStatus.Paid)
                 return BadRequest("Order is not in Paid state.");
+            // A deleted account's issued invoice is the last copy of who bought, so it is kept as it is.
+            if (await _context.Users.AnyAsync(u => u.Id == order.UserId && u.IsDeleted)
+                && await _context.Invoices.AnyAsync(i => i.OrderId == id && i.PdfData.Length > 0))
+                return Conflict("The account that placed this order is deleted, so its issued invoice is kept as it is and cannot be made again.");
 
             try
             {

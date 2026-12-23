@@ -297,6 +297,25 @@ public class ShopControllerTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task RegenerateInvoice_OfADeletedAccountsIssuedInvoice_IsRefused()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-gone", UserName = "deleted-user-gone", FirstName = "Deleted", LastName = "User", IsDeleted = true });
+        var order = new Order { UserId = "user-gone", VippsOrderId = "garge-order-regen-gone", TotalInOre = 10000, Status = OrderStatus.Paid };
+        await db.Orders.AddAsync(order, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        db.Invoices.Add(new Invoice { OrderId = order.Id, AmountInOre = 10000, PdfData = [1] });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var invoice = new Mock<IInvoiceService>();
+        var ctrl = CreateController(db, invoice: invoice.Object, settings: new AppSettings { Id = 1, VippsShopWebhookSecret = "secret" });
+
+        var result = await ctrl.RegenerateInvoice(order.Id);
+
+        Assert.Contains("deleted", Assert.IsType<ConflictObjectResult>(result).Value as string);
+        invoice.Verify(i => i.GenerateAndStoreAsync(It.IsAny<int>(), It.IsAny<bool>()), Times.Never);
+    }
+
+    [Fact]
     public async Task RegenerateInvoice_NotPaid_ReturnsBadRequest()
     {
         using var db = CreateDbContext();

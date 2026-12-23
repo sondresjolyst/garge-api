@@ -5,8 +5,9 @@ using Microsoft.EntityFrameworkCore.Migrations;
 namespace garge_api.Migrations;
 
 /// <summary>
-/// Keeps the buyer on every invoice and credit note, filled in from the accounts, orders and subscriptions as they are
-/// now. A deleted account's name and email were already replaced, so only its addresses are kept. Then the data the
+/// Keeps the buyer on every invoice and credit note, and on orders and subscriptions a deleted account can still be
+/// invoiced for. Fills in the buyer on every invoice and credit note from the accounts, orders and subscriptions as they
+/// are now. A deleted account's name and email were already replaced, so only its addresses are kept. Then the data the
 /// account deletion now erases goes for the accounts deleted before: pairing tokens, profiles, the consent IP and
 /// billing address of subscriptions, and the shipping address of finished orders. Down drops the columns and cannot
 /// bring the erased data back.
@@ -16,6 +17,27 @@ public partial class InvoiceBuyerSnapshot : Migration
     /// <inheritdoc />
     protected override void Up(MigrationBuilder migrationBuilder)
     {
+        migrationBuilder.AddColumn<string>(
+            name: "BuyerAddress",
+            table: "Subscriptions",
+            type: "character varying(500)",
+            maxLength: 500,
+            nullable: true);
+
+        migrationBuilder.AddColumn<string>(
+            name: "BuyerName",
+            table: "Subscriptions",
+            type: "character varying(101)",
+            maxLength: 101,
+            nullable: true);
+
+        migrationBuilder.AddColumn<string>(
+            name: "BuyerName",
+            table: "Orders",
+            type: "character varying(101)",
+            maxLength: 101,
+            nullable: true);
+
         migrationBuilder.AddColumn<string>(
             name: "BuyerAddress",
             table: "Invoices",
@@ -37,8 +59,9 @@ public partial class InvoiceBuyerSnapshot : Migration
             maxLength: 101,
             nullable: true);
 
-        // Raw SQL, since a data migration cannot use the DbContext. Order statuses are kept as literals so the migration
-        // does not change with the app code: 2 Failed, 3 Refunded, 5 Cancelled.
+        // Raw SQL, since a data migration cannot use the DbContext. The backfill takes the account data as it is when the
+        // migration runs, which for an invoice issued long ago may differ from what it showed. Order statuses are kept as
+        // literals so the migration does not change with the app code: 2 Failed, 3 Refunded, 5 Cancelled.
         migrationBuilder.Sql("""
             UPDATE "Invoices" i
             SET "BuyerName" = CASE WHEN u."IsDeleted" THEN NULL ELSE u."FirstName" || ' ' || u."LastName" END,
@@ -90,6 +113,18 @@ public partial class InvoiceBuyerSnapshot : Migration
     /// <inheritdoc />
     protected override void Down(MigrationBuilder migrationBuilder)
     {
+        migrationBuilder.DropColumn(
+            name: "BuyerAddress",
+            table: "Subscriptions");
+
+        migrationBuilder.DropColumn(
+            name: "BuyerName",
+            table: "Subscriptions");
+
+        migrationBuilder.DropColumn(
+            name: "BuyerName",
+            table: "Orders");
+
         migrationBuilder.DropColumn(
             name: "BuyerAddress",
             table: "Invoices");

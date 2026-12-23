@@ -1042,13 +1042,12 @@ public class InvoiceServiceTests
 
     private const string BuyerAddress = "Storgata 1, 0155 Oslo";
 
-    // What the account deletion leaves on the user and a finished order.
+    // The account deletion: garge's erasure of orders and subscriptions, then the scrub of the user.
     private static async Task DeleteAccountAsync(ApplicationDbContext db, string userId)
     {
         var user = await db.Users.SingleAsync(u => u.Id == userId, TestContext.Current.CancellationToken);
+        await DeletedAccountErasure.EraseAsync(db, user, TestContext.Current.CancellationToken);
         (user.FirstName, user.LastName, user.Email, user.IsDeleted) = ("Deleted", "User", $"deleted-{userId}@deleted.invalid", true);
-        foreach (var order in db.Orders.Where(o => o.UserId == userId)) order.ShippingAddress = null;
-        foreach (var sub in db.Subscriptions.Where(s => s.UserId == userId)) sub.BillingAddress = null;
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
     }
 
@@ -1086,6 +1085,7 @@ public class InvoiceServiceTests
         var (sale, order) = await InvoicedOrderAsync(db);
         // The migration keeps only the address of a deleted account's sale.
         sale.BuyerAddress = BuyerAddress;
+        order.ShippedAt = DateTime.UtcNow.AddDays(-1);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         await DeleteAccountAsync(db, "user-1");
         order.RefundedInOre = 10000;
@@ -1115,7 +1115,7 @@ public class InvoiceServiceTests
             });
         var (svc, db, _, _) = Create(pdf);
         var order = await SeedPaidOrderAsync(db);
-        order.ShippingAddress = BuyerAddress;
+        (order.ShippingAddress, order.ShippedAt) = (BuyerAddress, DateTime.UtcNow);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         await Assert.ThrowsAsync<Exception>(() => svc.GenerateAndStoreAsync(order.Id));
         await DeleteAccountAsync(db, "user-1");
@@ -1131,7 +1131,7 @@ public class InvoiceServiceTests
     }
 
     [Fact]
-    public async Task ALateChargeForADeletedAccount_DoesNotFetchTheBillingAddressAgain()
+    public async Task ALateChargeForADeletedAccount_NamesTheBuyerKeptAtDeletion_AndFetchesNoAddress()
     {
         var vipps = new Mock<IVippsService>();
         vipps.Setup(v => v.GetAgreementAsync("agr-test", false)).ReturnsAsync(new VippsAgreement { Id = "agr-test", Sub = "sub-env" });
@@ -1139,6 +1139,8 @@ public class InvoiceServiceTests
             .ReturnsAsync(new VippsUserInfo { Address = new VippsAddress { Formatted = BuyerAddress } });
         var (svc, db, email, _) = Create(vipps: vipps);
         var subscription = await SeedSubscriptionAsync(db);
+        subscription.BillingAddress = BuyerAddress;
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         await DeleteAccountAsync(db, "user-sub");
 
         await svc.GenerateForSubscriptionChargeAsync(subscription.Id, "charge-late", 29900, DateTime.UtcNow);
@@ -1147,7 +1149,8 @@ public class InvoiceServiceTests
 
         Assert.Null((await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).BillingAddress);
         var invoice = await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
-        Assert.Equal((null, null, null), (invoice.BuyerName, invoice.BuyerEmail, invoice.BuyerAddress));
+        Assert.Equal(("Sondre Sjølyst", null, BuyerAddress), (invoice.BuyerName, invoice.BuyerEmail, invoice.BuyerAddress));
+        vipps.Verify(v => v.GetAgreementAsync(It.IsAny<string>(), It.IsAny<bool>()), Times.Never);
         Assert.NotEmpty(invoice.PdfData);
         email.Verify(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<EmailAttachment>?>()), Times.Never);
     }
@@ -1169,6 +1172,28 @@ public class InvoiceServiceTests
         Assert.NotEmpty(replacement.PdfData);
         // Done, so the retry job leaves it.
         Assert.NotNull((await db.Invoices.AsNoTracking().SingleAsync(i => i.Id == original.Id, TestContext.Current.CancellationToken)).VatCorrectionEmailedAt);
+        email.Verify(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<EmailAttachment>?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task AnOrderOpenWhenTheAccountWasDeleted_IsInvoicedToTheBuyer_WhoGoesFromTheOrderOnceItIsFinished()
+    {
+        var (svc, db, email, _) = Create();
+        var order = await SeedPaidOrderAsync(db);
+        (order.Status, order.ShippingAddress) = (OrderStatus.Reserved, BuyerAddress);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        await DeleteAccountAsync(db, "user-1");
+        // Captured after the deletion, which ships it.
+        (order.Status, order.ShippedAt) = (OrderStatus.Paid, DateTime.UtcNow);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        await svc.GenerateAndStoreAsync(order.Id);
+        await DeletedAccountErasure.SweepAsync(db, TestContext.Current.CancellationToken);
+
+        var invoice = await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(("Sondre Sjølyst", null, BuyerAddress), (invoice.BuyerName, invoice.BuyerEmail, invoice.BuyerAddress));
+        var swept = await db.Orders.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal((null, null), (swept.BuyerName, swept.ShippingAddress));
         email.Verify(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<EmailAttachment>?>()), Times.Never);
     }
 }
