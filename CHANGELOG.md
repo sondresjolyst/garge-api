@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.26.0](https://github.com/sondresjolyst/garge-api/compare/v2.25.1...v2.26.0) (2026-12-23)
+
+
+### Features
+
+* **admin:** show waiting agreement stops in the subscription list ([#623](https://github.com/sondresjolyst/garge-api/issues/623)) ([b23fdd7](https://github.com/sondresjolyst/garge-api/commit/b23fdd75ffcf59247e8af427c18ec098e69b0697))
+
+
+### Bug Fixes
+
+* **deps:** update AppKit.Pdf to 2.0.4 ([#626](https://github.com/sondresjolyst/garge-api/issues/626)) ([04cb117](https://github.com/sondresjolyst/garge-api/commit/04cb11791019d4937be4191250e004a6153d7c59)), closes [#535](https://github.com/sondresjolyst/garge-api/issues/535)
+
 ## [2.25.1](https://github.com/sondresjolyst/garge-api/compare/v2.25.0...v2.25.1) (2026-12-23)
 
 
