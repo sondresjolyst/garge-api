@@ -68,7 +68,7 @@ namespace garge_api.Services
             var html = BuildInvoiceHtml(order, InvoiceBuyer.Of(invoice, order.User, order.ShippingAddress), settings, invoice.Id, invoice.IssuedAt);
             await RenderAsync(db, invoice, html);
 
-            await EmailInvoiceAsync(db, invoice, order.User?.Email, settings, html);
+            await EmailInvoiceAsync(db, invoice, Recipient(order.User), settings, html);
 
             _logger.LogInformation("Invoice {InvoiceId} generated for order {OrderId}", invoice.Id, orderId);
             return invoice.Id;
@@ -149,12 +149,15 @@ namespace garge_api.Services
                 settings, invoice.Id, invoice.IssuedAt, invoice.AmountInOre, invoice.VatPercentage);
             await RenderAsync(db, invoice, html);
 
-            await EmailInvoiceAsync(db, invoice, subscription.User?.Email, settings, html);
+            await EmailInvoiceAsync(db, invoice, Recipient(subscription.User), settings, html);
 
             _logger.LogInformation("Invoice {InvoiceId} generated for subscription {SubscriptionId} charge {ChargeId}",
                 invoice.Id, subscriptionId, vippsChargeId);
             return invoice.Id;
         }
+
+        // Where a sales document is emailed. A deleted account has no address, so its documents are stored and not sent.
+        private static string? Recipient(User? user) => user is { IsDeleted: false } ? user.Email : null;
 
         /// <summary>How long the retry job keeps sending an invoice email that Brevo did not accept.</summary>
         internal static readonly TimeSpan EmailRetryFor = TimeSpan.FromDays(7);
@@ -200,10 +203,10 @@ namespace garge_api.Services
                 .FirstAsync(i => i.Id == invoiceId, ct);
             var settings = await db.AppSettings.FindAsync([1], ct) ?? new AppSettings();
             if (invoice.Order != null)
-                await EmailInvoiceAsync(db, invoice, invoice.Order.User?.Email, settings,
+                await EmailInvoiceAsync(db, invoice, Recipient(invoice.Order.User), settings,
                     BuildInvoiceHtml(invoice.Order, InvoiceBuyer.Of(invoice), settings, invoice.Id, invoice.IssuedAt));
             else if (invoice.Subscription != null)
-                await EmailInvoiceAsync(db, invoice, invoice.Subscription.User?.Email, settings,
+                await EmailInvoiceAsync(db, invoice, Recipient(invoice.Subscription.User), settings,
                     BuildSubscriptionInvoiceHtml(invoice.Subscription, InvoiceBuyer.Of(invoice), settings, invoice.Id, invoice.IssuedAt, invoice.AmountInOre, invoice.VatPercentage));
         }
 
@@ -262,10 +265,11 @@ namespace garge_api.Services
                     .ToListAsync(ct);
                 // Sales with refunds that have no credit note yet, such as when making it failed.
                 uncredited = await UncreditedRefundsAsync(db, ct);
-                // Invoices with a PDF whose email Brevo did not accept.
+                // Invoices with a PDF whose email Brevo did not accept. A deleted account has nobody to send to.
                 unsent = await db.Invoices.AsNoTracking()
                     .Where(i => i.PdfData.Length > 0 && i.EmailedAt == null && i.CreditsInvoiceId == null && i.ReplacesInvoiceId == null
-                                && i.IssuedAt >= since && i.IssuedAt <= cutoff)
+                                && i.IssuedAt >= since && i.IssuedAt <= cutoff
+                                && !(i.Order != null && i.Order.User!.IsDeleted) && !(i.Subscription != null && i.Subscription.User!.IsDeleted))
                     .Select(i => i.Id)
                     .ToListAsync(ct);
             }
@@ -509,7 +513,7 @@ namespace garge_api.Services
             if (note.PdfData.Length == 0) await RenderAsync(db, note, html);
             if (note.EmailedAt != null) return;
 
-            var buyerEmail = (original.Order?.User ?? original.Subscription?.User)?.Email;
+            var buyerEmail = Recipient(original.Order?.User ?? original.Subscription?.User);
             if (!string.IsNullOrEmpty(buyerEmail))
             {
                 var accepted = await _emailService.SendEmailAsync(
@@ -552,7 +556,7 @@ namespace garge_api.Services
             if (creditNote.PdfData.Length == 0) await RenderAsync(db, creditNote, creditHtml);
             if (replacement.PdfData.Length == 0) await RenderAsync(db, replacement, invoiceHtml);
 
-            var buyerEmail = (original.Order?.User ?? original.Subscription?.User)?.Email;
+            var buyerEmail = Recipient(original.Order?.User ?? original.Subscription?.User);
             if (!string.IsNullOrEmpty(buyerEmail))
             {
                 var accepted = await _emailService.SendEmailAsync(
