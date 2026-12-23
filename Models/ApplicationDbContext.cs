@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Migrations;
 using SjolystInnovation.AppKit.Auth;
 using SjolystInnovation.AppKit.SiteSettings;
 
@@ -76,6 +77,15 @@ namespace garge_api.Models
         public DbSet<AccountConsent> AccountConsents { get; set; }
         public DbSet<ConsentRequirement> ConsentRequirements { get; set; }
         public DbSet<SignUpMailLog> SignUpMailLogs { get; set; }
+
+        /// <summary>
+        /// Lets migrations use <see cref="NonTransactionalSqlOperation"/>. The replacement only takes effect on
+        /// providers that have a migrations SQL generator, so the in-memory test provider is unaffected.
+        /// </summary>
+        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+        {
+            optionsBuilder.ReplaceService<IMigrationsSqlGenerator, NonTransactionalSqlGenerator>();
+        }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
