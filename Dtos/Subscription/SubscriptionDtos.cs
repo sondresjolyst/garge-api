@@ -71,6 +71,10 @@ namespace garge_api.Dtos.Subscription
         public DateTime? StartDate { get; set; }
         public DateTime? NextChargeDate { get; set; }
         public int InvoiceCount { get; set; }
+        /// <summary>When an agreement stop started waiting for the admin, or null when none is waiting.</summary>
+        public DateTime? AgreementStopRequestedAt { get; set; }
+        /// <summary>Whether the subscription has a Vipps agreement id. Clearing a stop without one needs the admin's confirmation.</summary>
+        public bool HasVippsAgreement { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime UpdatedAt { get; set; }
     }

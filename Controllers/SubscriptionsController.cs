@@ -71,6 +71,8 @@ namespace garge_api.Controllers
                     StartDate = s.StartDate,
                     NextChargeDate = s.NextChargeDate,
                     InvoiceCount = _context.Invoices.Count(i => i.SubscriptionId == s.Id),
+                    AgreementStopRequestedAt = s.AgreementStopRequestedAt,
+                    HasVippsAgreement = !string.IsNullOrEmpty(s.VippsAgreementId),
                     CreatedAt = s.CreatedAt,
                     UpdatedAt = s.UpdatedAt,
                 })
