@@ -1878,6 +1878,28 @@ public class SubscriptionsControllerTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task GetAll_ShowsAWaitingAgreementStopAndWhetherThereIsAnAgreement()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        await db.Users.AddAsync(new User { Id = "user-1", UserName = "u1", Email = "u1@example.com", FirstName = "U", LastName = "One" }, TestContext.Current.CancellationToken);
+        var requested = new DateTime(2026, 12, 20, 8, 0, 0, DateTimeKind.Utc);
+        await db.Subscriptions.AddRangeAsync([
+            new Subscription { UserId = "user-1", ProductId = 1, VippsAgreementId = "agr_1", Status = SubscriptionStatus.Active, AgreementStopRequestedAt = requested, CreatedAt = requested },
+            new Subscription { UserId = "user-1", ProductId = 1, VippsAgreementId = "", Status = SubscriptionStatus.Pending, CreatedAt = requested.AddDays(-1) },
+        ]);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var ok = Assert.IsType<OkObjectResult>(await CreateController(db).GetAllSubscriptions());
+        var rows = Assert.IsType<List<AdminSubscriptionResponseDto>>(ok.Value);
+
+        Assert.Equal(requested, rows[0].AgreementStopRequestedAt);
+        Assert.True(rows[0].HasVippsAgreement);
+        Assert.Null(rows[1].AgreementStopRequestedAt);
+        Assert.False(rows[1].HasVippsAgreement);
+    }
+
+    [Fact]
     public async Task Initiate_AccountDeletedWhileTheAgreementIsCreated_StopsTheAgreement()
     {
         using var db = CreateDbContext();
