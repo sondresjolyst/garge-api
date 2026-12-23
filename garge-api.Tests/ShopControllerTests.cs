@@ -368,6 +368,44 @@ public class ShopControllerTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task Webhook_LateAuthorizedEvent_DoesNotFillInTheAddressOfAFinishedOrderOfADeletedAccount()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-gone", UserName = "deleted-user-gone", FirstName = "Deleted", LastName = "User", IsDeleted = true });
+        var order = new Order
+        {
+            UserId = "user-gone",
+            VippsOrderId = "garge-order-000009",
+            TotalInOre = 10000,
+            Status = OrderStatus.Cancelled
+        };
+        await db.Orders.AddAsync(order, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var vipps = MockVipps();
+        vipps.Setup(v => v.GetPaymentAsync(order.VippsOrderId, order.IsTest))
+            .ReturnsAsync(new VippsPayment { Reference = order.VippsOrderId, State = "AUTHORIZED", ProfileSub = "sub-abc" });
+        vipps.Setup(v => v.GetUserInfoAsync("sub-abc", false))
+            .ReturnsAsync(new VippsUserInfo { Address = new VippsAddress { Formatted = "Mårvegen 21a, 4347 Lye, Norway" } });
+        var body = JsonSerializer.Serialize(new
+        {
+            reference = order.VippsOrderId,
+            pspReference = "psp-9",
+            name = "AUTHORIZED",
+            success = true,
+            amount = new { value = 10000, currency = "NOK" },
+            msn = "msn-prod"
+        });
+        var ctrl = CreateWebhook(db, vipps: vipps, settings: new AppSettings { Id = 1, VippsShopWebhookSecret = "secret" });
+        SetupValidWebhookRequest(ctrl, body);
+
+        Assert.Equal(200, await ctrl.Webhook());
+
+        var updated = await db.Orders.AsNoTracking().SingleAsync(o => o.Id == order.Id, TestContext.Current.CancellationToken);
+        Assert.Null(updated.ShippingAddress);
+    }
+
+    [Fact]
     public async Task Webhook_AuthorizedEvent_KeepsExistingAddress_WhenVippsHasNone()
     {
         using var db = CreateDbContext();

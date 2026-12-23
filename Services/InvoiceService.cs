@@ -58,13 +58,14 @@ namespace garge_api.Services
                     OrderId = orderId, AmountInOre = order.TotalInOre, IssuedAt = DateTime.UtcNow, PdfData = [],
                     VatPercentage = order.OrderItems.Select(i => i.VatPercentage).DefaultIfEmpty(0).Max()
                 };
+                InvoiceBuyer.Live(order.User, order.ShippingAddress).KeepOn(invoice);
                 db.Invoices.Add(invoice);
                 await db.SaveChangesAsync();
             }
 
             if (wasNewRow) await CheckVatThresholdAsync(scope);
 
-            var html = BuildInvoiceHtml(order, settings, invoice.Id, invoice.IssuedAt);
+            var html = BuildInvoiceHtml(order, InvoiceBuyer.Of(invoice, order.User, order.ShippingAddress), settings, invoice.Id, invoice.IssuedAt);
             await RenderAsync(db, invoice, html);
 
             await EmailInvoiceAsync(db, invoice, order.User?.Email, settings, html);
@@ -96,7 +97,8 @@ namespace garge_api.Services
             // Fallback: if the agreement-activated webhook hasn't populated
             // BillingAddress yet (race with first charge), fetch from Vipps now.
             // Vipps service may be absent in test setups; skip silently then.
-            if (existing == null && string.IsNullOrEmpty(subscription.BillingAddress))
+            // A deleted account's address was erased, and a late charge must not bring it back.
+            if (existing == null && string.IsNullOrEmpty(subscription.BillingAddress) && subscription.User is { IsDeleted: false })
             {
                 var vipps = scope.ServiceProvider.GetService<IVippsService>();
                 if (vipps != null)
@@ -137,12 +139,14 @@ namespace garge_api.Services
                     // The capture is the sale, so its date decides the rate however late the webhook is handled.
                     VatPercentage = Pricing.VatPercentFor(settings, occurredAt)
                 };
+                InvoiceBuyer.Live(subscription.User, subscription.BillingAddress).KeepOn(invoice);
                 db.Invoices.Add(invoice);
                 await db.SaveChangesAsync();
                 await CheckVatThresholdAsync(scope);
             }
 
-            var html = BuildSubscriptionInvoiceHtml(subscription, settings, invoice.Id, invoice.IssuedAt, invoice.AmountInOre, invoice.VatPercentage);
+            var html = BuildSubscriptionInvoiceHtml(subscription, InvoiceBuyer.Of(invoice, subscription.User, subscription.BillingAddress),
+                settings, invoice.Id, invoice.IssuedAt, invoice.AmountInOre, invoice.VatPercentage);
             await RenderAsync(db, invoice, html);
 
             await EmailInvoiceAsync(db, invoice, subscription.User?.Email, settings, html);
@@ -197,10 +201,10 @@ namespace garge_api.Services
             var settings = await db.AppSettings.FindAsync([1], ct) ?? new AppSettings();
             if (invoice.Order != null)
                 await EmailInvoiceAsync(db, invoice, invoice.Order.User?.Email, settings,
-                    BuildInvoiceHtml(invoice.Order, settings, invoice.Id, invoice.IssuedAt));
+                    BuildInvoiceHtml(invoice.Order, InvoiceBuyer.Of(invoice), settings, invoice.Id, invoice.IssuedAt));
             else if (invoice.Subscription != null)
                 await EmailInvoiceAsync(db, invoice, invoice.Subscription.User?.Email, settings,
-                    BuildSubscriptionInvoiceHtml(invoice.Subscription, settings, invoice.Id, invoice.IssuedAt, invoice.AmountInOre, invoice.VatPercentage));
+                    BuildSubscriptionInvoiceHtml(invoice.Subscription, InvoiceBuyer.Of(invoice), settings, invoice.Id, invoice.IssuedAt, invoice.AmountInOre, invoice.VatPercentage));
         }
 
         /// <summary>How long a PDF counts as being made before the retry job tries it again.</summary>
@@ -380,6 +384,8 @@ namespace garge_api.Services
                         Kind = InvoiceKind.Invoice, ReplacesInvoiceId = original.Id,
                         AmountInOre = remaining, VatPercentage = Pricing.VatPercent, IssuedAt = now, PdfData = []
                     };
+                    InvoiceBuyer.Copy(original, creditNote);
+                    InvoiceBuyer.Copy(original, replacement);
                     db.Invoices.AddRange(creditNote, replacement);
                     original.VatCorrectedAt = now;
                     await db.SaveChangesAsync(ct);
@@ -437,6 +443,7 @@ namespace garge_api.Services
                     Kind = InvoiceKind.CreditNote, ForRefund = true, CreditsInvoiceId = current.Id,
                     AmountInOre = -toCredit, VatPercentage = current.VatPercentage, IssuedAt = DateTime.UtcNow, PdfData = []
                 };
+                InvoiceBuyer.Copy(original, note);
                 db.Invoices.Add(note);
                 await db.SaveChangesAsync(ct);
                 noteId = note.Id;
@@ -563,12 +570,11 @@ namespace garge_api.Services
             await db.SaveChangesAsync(ct);
         }
 
+        // The buyer kept on the original sale, which its credit notes and new invoice are made out to as well.
         private static (string Name, List<string> Lines) Buyer(Invoice original)
         {
-            var user = original.Order?.User ?? original.Subscription?.User;
-            var name = user != null ? $"{user.FirstName} {user.LastName}" : "Customer";
-            var address = original.Order?.ShippingAddress ?? original.Subscription?.BillingAddress;
-            return (name, [user?.Email ?? string.Empty, address ?? string.Empty]);
+            var buyer = InvoiceBuyer.Of(original);
+            return (buyer.DisplayName, [buyer.Email ?? string.Empty, buyer.Address ?? string.Empty]);
         }
 
         // What was sold, from the original sale.
@@ -741,7 +747,7 @@ namespace garge_api.Services
         }
 
         private static string BuildSubscriptionInvoiceHtml(
-            Subscription subscription, AppSettings s, int invoiceId, DateTime issuedAt, int amountInOre, int vatPercent)
+            Subscription subscription, InvoiceBuyer buyer, AppSettings s, int invoiceId, DateTime issuedAt, int amountInOre, int vatPercent)
         {
             static string Nok(int ore) => MoneyFormat.Nok(ore);
             static string H(string? v) => HttpUtility.HtmlEncode(v ?? string.Empty);
@@ -749,10 +755,6 @@ namespace garge_api.Services
             var product = subscription.Product;
             var productName = product?.Name ?? "Subscription";
             var period = product?.Interval == BillingInterval.Yearly ? "year" : "month";
-            var buyerName = subscription.User != null
-                ? $"{subscription.User.FirstName} {subscription.User.LastName}"
-                : "—";
-
             var (net, vatAmount) = Pricing.Split(amountInOre, vatPercent);
             var subRows = BuildVatSubRows(vatPercent, net, vatAmount);
 
@@ -766,8 +768,8 @@ namespace garge_api.Services
                 to: new EmailLayout.Party
                 {
                     Label = "Bill to",
-                    Name = buyerName,
-                    Lines = { subscription.User?.Email ?? string.Empty, subscription.BillingAddress ?? string.Empty }
+                    Name = buyer.DisplayName,
+                    Lines = { buyer.Email ?? string.Empty, buyer.Address ?? string.Empty }
                 });
 
             var body = $$"""
@@ -815,7 +817,7 @@ namespace garge_api.Services
             }, body, vatRegistered: vatPercent > 0);
         }
 
-        private static string BuildInvoiceHtml(Order order, AppSettings s, int invoiceId, DateTime issuedAt)
+        private static string BuildInvoiceHtml(Order order, InvoiceBuyer buyer, AppSettings s, int invoiceId, DateTime issuedAt)
         {
             static string Nok(int ore) => MoneyFormat.Nok(ore);
             static string H(string? v) => HttpUtility.HtmlEncode(v ?? string.Empty);
@@ -858,8 +860,6 @@ namespace garge_api.Services
                 ? $"Shipped on {order.ShippedAt.Value:yyyy-MM-dd}."
                 : "Estimated delivery: 3–5 business days from shipment.";
 
-            var buyerName = order.User != null ? $"{order.User.FirstName} {order.User.LastName}" : "—";
-
             var partiesHtml = EmailLayout.RenderParties(
                 from: new EmailLayout.Party
                 {
@@ -870,8 +870,8 @@ namespace garge_api.Services
                 to: new EmailLayout.Party
                 {
                     Label = "Bill to",
-                    Name = buyerName,
-                    Lines = { order.User?.Email ?? string.Empty, order.ShippingAddress ?? string.Empty }
+                    Name = buyer.DisplayName,
+                    Lines = { buyer.Email ?? string.Empty, buyer.Address ?? string.Empty }
                 });
 
             var body = $$"""
@@ -906,7 +906,7 @@ namespace garge_api.Services
 
                 <div class="footer">
                   <p>Paid via Vipps.</p>
-                  <p>Delivery address: {{H(order.ShippingAddress)}} — {{deliveryNote}}</p>
+                  <p>Delivery address: {{H(buyer.Address)}} — {{deliveryNote}}</p>
                 </div>
                 """;
 

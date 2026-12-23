@@ -44,6 +44,11 @@ namespace garge_api.Services
                         .GetRequiredService<AppKitDailyStats<ApplicationDbContext, DailyStatSnapshot>>()
                         .FreezeMissingDaysAsync(db, stoppingToken);
 
+                    // An order that was still open when its account was deleted loses its address once it is finished.
+                    var cleared = await OrderAddressErasure.SweepAsync(db, stoppingToken);
+                    if (cleared > 0)
+                        _logger.LogInformation("Cleared the shipping address of {Count} finished order(s) of deleted users", cleared);
+
                     var purged = await PurgeAsync(db, stoppingToken);
                     if (purged > 0)
                         _logger.LogInformation("Purged {Count} soft-deleted user(s) past their retention window", purged);

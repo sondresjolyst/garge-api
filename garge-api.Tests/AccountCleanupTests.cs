@@ -2,6 +2,7 @@ using garge_api.Helpers;
 using garge_api.Hubs;
 using garge_api.Models;
 using garge_api.Models.Group;
+using garge_api.Models.Pairing;
 using garge_api.Models.Push;
 using garge_api.Models.Sensor;
 using garge_api.Models.Shop;
@@ -59,6 +60,89 @@ public class AccountCleanupTests : ControllerTestBase
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal("someone-else", Assert.Single(db.PushSubscriptions).UserId);
+    }
+
+    [Fact]
+    public async Task Erasing_removes_the_pairing_tokens_and_the_profile()
+    {
+        using var db = CreateDbContext();
+        var user = MakeDbUser();
+        var other = MakeDbUser("someone-else");
+        var now = DateTime.UtcNow;
+        db.PairingTokens.AddRange(
+            new PairingToken { Token = "OPEN00000001", UserId = user.Id, ExpiresAt = now.AddMinutes(10) },
+            new PairingToken { Token = "USED00000001", UserId = user.Id, ExpiresAt = now.AddMinutes(-10), ConsumedAt = now.AddMinutes(-20) },
+            new PairingToken { Token = "OTHER0000001", UserId = other.Id, ExpiresAt = now.AddMinutes(10) });
+        db.UserProfiles.AddRange(new UserProfile { Id = user.Id, User = user }, new UserProfile { Id = other.Id, User = other });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        await Eraser(db).EraseAsync(user, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(other.Id, Assert.Single(db.PairingTokens).UserId);
+        Assert.Equal(other.Id, Assert.Single(db.UserProfiles).Id);
+    }
+
+    [Fact]
+    public async Task Erasing_clears_the_consent_ip_and_billing_address_and_keeps_when_consent_was_given()
+    {
+        using var db = CreateDbContext();
+        var user = MakeDbUser();
+        var consentAt = new DateTime(2026, 3, 1, 10, 0, 0, DateTimeKind.Utc);
+        Subscription Consented(string agreementId, SubscriptionStatus status, string ip, string address, string userId = "user-1") => new()
+        {
+            UserId = userId,
+            ProductId = 1,
+            VippsAgreementId = agreementId,
+            Status = status,
+            ConsentAcceptedAt = consentAt,
+            ConsentIp = ip,
+            BillingAddress = address
+        };
+        db.Subscriptions.AddRange(
+            Consented("agr-active", SubscriptionStatus.Active, "203.0.113.7", "Storgata 1, 0155 Oslo"),
+            Consented("agr-stopped", SubscriptionStatus.Stopped, "203.0.113.7", "Storgata 1, 0155 Oslo"),
+            Consented("agr-other", SubscriptionStatus.Active, "198.51.100.1", "Kirkegata 2, 0153 Oslo", userId: "someone-else"));
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        await Eraser(db).EraseAsync(user, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var mine = db.Subscriptions.AsNoTracking().Where(s => s.UserId == user.Id).ToList();
+        Assert.Equal(2, mine.Count);
+        Assert.All(mine, s => Assert.Equal((null, null, consentAt), (s.ConsentIp, s.BillingAddress, s.ConsentAcceptedAt)));
+        var others = db.Subscriptions.AsNoTracking().Single(s => s.UserId == "someone-else");
+        Assert.Equal(("198.51.100.1", "Kirkegata 2, 0153 Oslo"), (others.ConsentIp, others.BillingAddress));
+    }
+
+    [Fact]
+    public async Task Erasing_clears_the_address_of_finished_orders_and_keeps_it_on_open_orders_and_invoices()
+    {
+        using var db = CreateDbContext();
+        var user = MakeDbUser();
+        const string address = "Storgata 1, 0155 Oslo";
+        var shipped = DateTime.UtcNow.AddDays(-3);
+        Order Make(int id, OrderStatus status, DateTime? shippedAt = null, string userId = "user-1") =>
+            new() { Id = id, UserId = userId, VippsOrderId = $"garge-order-{id:D6}", TotalInOre = 9900, Status = status, ShippedAt = shippedAt, ShippingAddress = address };
+        db.Orders.AddRange(
+            Make(1, OrderStatus.Paid, shipped),
+            Make(2, OrderStatus.Refunded),
+            Make(3, OrderStatus.Cancelled),
+            Make(4, OrderStatus.Failed),
+            Make(5, OrderStatus.Paid),
+            Make(6, OrderStatus.Pending),
+            Make(7, OrderStatus.Reserved),
+            Make(8, OrderStatus.Paid, shipped, userId: "someone-else"));
+        db.Invoices.Add(new Invoice { OrderId = 1, AmountInOre = 9900, PdfData = [1], BuyerName = "First Last", BuyerEmail = "user@test.com", BuyerAddress = address });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        await Eraser(db).EraseAsync(user, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var kept = db.Orders.AsNoTracking().Where(o => o.ShippingAddress != null).Select(o => o.Id).OrderBy(id => id).ToList();
+        Assert.Equal([5, 6, 7, 8], kept);
+        var invoice = Assert.Single(db.Invoices.AsNoTracking());
+        Assert.Equal(("First Last", address), (invoice.BuyerName, invoice.BuyerAddress));
     }
 
     [Fact]

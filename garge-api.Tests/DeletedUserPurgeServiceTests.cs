@@ -212,4 +212,29 @@ public class DeletedUserPurgeServiceTests
 
         Assert.Equal(expected, DeletedUserPurgeService.IsRetentionExpired(dates, now));
     }
+
+    [Fact]
+    public async Task Sweep_ClearsTheAddressOfADeletedAccountsOrderOnceItIsFinished()
+    {
+        using var db = NewDb();
+        AddDeletedUser(db, "gone");
+        AddDeletedUser(db, "live", deleted: false);
+        var open = new Order { UserId = "gone", TotalInOre = 1000, Status = OrderStatus.Reserved, ShippingAddress = "Storgata 1, 0155 Oslo" };
+        var otherOpen = new Order { UserId = "gone", TotalInOre = 1000, Status = OrderStatus.Pending, ShippingAddress = "Storgata 1, 0155 Oslo" };
+        var live = new Order { UserId = "live", TotalInOre = 1000, Status = OrderStatus.Paid, ShippedAt = DateTime.UtcNow, ShippingAddress = "Kirkegata 2, 0153 Oslo" };
+        db.Orders.AddRange(open, otherOpen, live);
+        await db.SaveChangesAsync(Ct);
+
+        // Captured after the account was deleted, which ships it.
+        open.Status = OrderStatus.Paid;
+        open.ShippedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(Ct);
+
+        Assert.Equal(1, await OrderAddressErasure.SweepAsync(db, Ct));
+
+        db.ChangeTracker.Clear();
+        Assert.Null((await db.Orders.SingleAsync(o => o.Id == open.Id, Ct)).ShippingAddress);
+        Assert.Equal("Storgata 1, 0155 Oslo", (await db.Orders.SingleAsync(o => o.Id == otherOpen.Id, Ct)).ShippingAddress);
+        Assert.Equal("Kirkegata 2, 0153 Oslo", (await db.Orders.SingleAsync(o => o.Id == live.Id, Ct)).ShippingAddress);
+    }
 }

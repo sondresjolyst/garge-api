@@ -50,6 +50,8 @@ namespace garge_api.Services
             db.GroupSensors.RemoveRange(db.GroupSensors.Where(gs => gs.Group.UserId == userId));
             db.GroupSwitches.RemoveRange(db.GroupSwitches.Where(gs => gs.Group.UserId == userId));
             db.Groups.RemoveRange(db.Groups.Where(g => g.UserId == userId));
+            db.PairingTokens.RemoveRange(db.PairingTokens.Where(t => t.UserId == userId));
+            db.UserProfiles.RemoveRange(db.UserProfiles.Where(p => p.Id == userId));
 
             foreach (var sid in sensorIds) ownership.InvalidateSensor(sid);
             foreach (var sid in switchIds) ownership.InvalidateSwitch(sid);
@@ -63,6 +65,16 @@ namespace garge_api.Services
                 .ToListAsync(cancellationToken);
             foreach (var sub in openSubscriptions)
                 SubscriptionAgreementStops.MarkStopped(sub, now);
+
+            // The invoices keep the buyer as it was when they were issued, so the addresses and the consent IP go.
+            // The time of the consent stays.
+            var subscriptions = await db.Subscriptions.Where(s => s.UserId == userId).ToListAsync(cancellationToken);
+            foreach (var sub in subscriptions)
+            {
+                sub.ConsentIp = null;
+                sub.BillingAddress = null;
+            }
+            await OrderAddressErasure.ClearFinishedAsync(db.Orders.Where(o => o.UserId == userId), cancellationToken);
         }
     }
 

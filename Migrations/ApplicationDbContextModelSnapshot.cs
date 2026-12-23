@@ -16,7 +16,7 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261222223818_BackfillUserProfiles";
+    public override string LastMigrationId => "20261223221337_InvoiceBuyerSnapshot";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -1773,6 +1773,18 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<int>("AmountInOre")
                     .HasColumnType("integer");
+
+                b.Property<string>("BuyerAddress")
+                    .HasMaxLength(500)
+                    .HasColumnType("character varying(500)");
+
+                b.Property<string>("BuyerEmail")
+                    .HasMaxLength(256)
+                    .HasColumnType("character varying(256)");
+
+                b.Property<string>("BuyerName")
+                    .HasMaxLength(101)
+                    .HasColumnType("character varying(101)");
 
                 b.Property<int?>("CreditsInvoiceId")
                     .HasColumnType("integer");
