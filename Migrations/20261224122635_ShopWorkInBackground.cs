@@ -6,8 +6,9 @@ using Microsoft.EntityFrameworkCore.Migrations;
 namespace garge_api.Migrations;
 
 /// <summary>
-/// Adds the sent markers and try counters the background work claims its emails by. Orders and subscriptions past
-/// pending were confirmed by the webhook before, so they are marked sent and the work leaves them alone.
+/// Adds the sent markers and try counters the background work claims its emails by, and the admin alerts it sends.
+/// Orders and subscriptions past pending were confirmed by the webhook before, so they are marked sent and the work
+/// leaves them alone.
 /// </summary>
 public partial class ShopWorkInBackground : Migration
 {
@@ -53,6 +54,13 @@ public partial class ShopWorkInBackground : Migration
             nullable: false,
             defaultValue: 0);
 
+        migrationBuilder.AddColumn<int>(
+            name: "ChargeNoticeGeneration",
+            table: "Subscriptions",
+            type: "integer",
+            nullable: false,
+            defaultValue: 0);
+
         migrationBuilder.AddColumn<DateTime>(
             name: "ConfirmationAttemptedAt",
             table: "Orders",
@@ -85,6 +93,24 @@ public partial class ShopWorkInBackground : Migration
             nullable: false,
             defaultValue: 0);
 
+        migrationBuilder.CreateTable(
+            name: "AdminAlerts",
+            columns: table => new
+            {
+                Key = table.Column<string>(type: "character varying(200)", maxLength: 200, nullable: false),
+                Title = table.Column<string>(type: "character varying(200)", maxLength: 200, nullable: false),
+                Message = table.Column<string>(type: "character varying(2000)", maxLength: 2000, nullable: false),
+                AgreementOfSubscriptionId = table.Column<int>(type: "integer", nullable: true),
+                CreatedAt = table.Column<DateTime>(type: "timestamp with time zone", nullable: false),
+                SentAt = table.Column<DateTime>(type: "timestamp with time zone", nullable: true),
+                Attempts = table.Column<int>(type: "integer", nullable: false),
+                AttemptedAt = table.Column<DateTime>(type: "timestamp with time zone", nullable: true)
+            },
+            constraints: table =>
+            {
+                table.PrimaryKey("PK_AdminAlerts", x => x.Key);
+            });
+
         migrationBuilder.Sql("""
             UPDATE "Orders" SET "ConfirmationSentAt" = "CreatedAt" WHERE "Status" <> 0;
             UPDATE "Subscriptions" SET "ActivationEmailedAt" = COALESCE("StartDate", "CreatedAt") WHERE "Status" <> 0;
@@ -94,6 +120,9 @@ public partial class ShopWorkInBackground : Migration
     /// <inheritdoc />
     protected override void Down(MigrationBuilder migrationBuilder)
     {
+        migrationBuilder.DropTable(
+            name: "AdminAlerts");
+
         migrationBuilder.DropColumn(
             name: "ActivationEmailAttemptedAt",
             table: "Subscriptions");
@@ -116,6 +145,10 @@ public partial class ShopWorkInBackground : Migration
 
         migrationBuilder.DropColumn(
             name: "ChargeNoticeAttempts",
+            table: "Subscriptions");
+
+        migrationBuilder.DropColumn(
+            name: "ChargeNoticeGeneration",
             table: "Subscriptions");
 
         migrationBuilder.DropColumn(

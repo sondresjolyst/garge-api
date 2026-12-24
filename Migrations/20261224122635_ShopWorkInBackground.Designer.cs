@@ -12,7 +12,7 @@ using garge_api.Models;
 namespace garge_api.Migrations;
 
 [DbContext(typeof(ApplicationDbContext))]
-[Migration("20261224105335_ShopWorkInBackground")]
+[Migration("20261224122635_ShopWorkInBackground")]
 partial class ShopWorkInBackground
 {
     /// <inheritdoc />
@@ -562,6 +562,42 @@ partial class ShopWorkInBackground
                 b.HasKey("Id");
 
                 b.ToTable("UserProfiles");
+            });
+
+        modelBuilder.Entity("garge_api.Models.Admin.AdminAlert", b =>
+            {
+                b.Property<string>("Key")
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
+                b.Property<int?>("AgreementOfSubscriptionId")
+                    .HasColumnType("integer");
+
+                b.Property<DateTime?>("AttemptedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<int>("Attempts")
+                    .HasColumnType("integer");
+
+                b.Property<DateTime>("CreatedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("Message")
+                    .IsRequired()
+                    .HasMaxLength(2000)
+                    .HasColumnType("character varying(2000)");
+
+                b.Property<DateTime?>("SentAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("Title")
+                    .IsRequired()
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
+                b.HasKey("Key");
+
+                b.ToTable("AdminAlerts");
             });
 
         modelBuilder.Entity("garge_api.Models.Admin.AppSettings", b =>
@@ -2196,6 +2232,9 @@ partial class ShopWorkInBackground
                     .HasColumnType("timestamp with time zone");
 
                 b.Property<int>("ChargeNoticeAttempts")
+                    .HasColumnType("integer");
+
+                b.Property<int>("ChargeNoticeGeneration")
                     .HasColumnType("integer");
 
                 b.Property<DateTime?>("ConsentAcceptedAt")

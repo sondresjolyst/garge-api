@@ -42,14 +42,21 @@ namespace garge_api.Services
     /// </summary>
     internal static class WorkRetry
     {
-        /// <summary>How many tries a job gets, the first one included.</summary>
+        /// <summary>
+        /// How many tries a job gets, the first one included. The email of a sales document has no such limit. It is
+        /// tried until it is older than <see cref="InvoiceService.EmailRetryFor"/>.
+        /// </summary>
         public const int MaxAttempts = 12;
 
         /// <summary>The wait after try <paramref name="attempts"/> before the next one: 1, 2, 4 minutes and so on, up to 6 hours.</summary>
         public static TimeSpan Backoff(int attempts) => TimeSpan.FromMinutes(Math.Min(Math.Pow(2, Math.Max(0, attempts - 1)), 360));
 
         public static bool Due(int attempts, DateTime? attemptedAt, DateTime now) =>
-            attempts < MaxAttempts && (attemptedAt == null || attemptedAt.Value + Backoff(attempts) <= now);
+            attempts < MaxAttempts && BackedOff(attempts, attemptedAt, now);
+
+        /// <summary>Whether the wait after the last try has passed, however many tries there were.</summary>
+        public static bool BackedOff(int attempts, DateTime? attemptedAt, DateTime now) =>
+            attemptedAt == null || attemptedAt.Value + Backoff(attempts) <= now;
 
         /// <summary>
         /// Claims the next try of the row that <paramref name="match"/> finds, which has to check the attempts seen.
@@ -86,6 +93,26 @@ namespace garge_api.Services
         }
     }
 
+    /// <summary>The email a counted failed charge owes the subscriber, sent by the background work.</summary>
+    public static class SubscriptionChargeNotices
+    {
+        /// <summary>
+        /// Owes <paramref name="notice"/> with no tries yet, as a new generation. The columns are written even when they
+        /// hold these values already, so a try claimed for an earlier notice can never clear this one. The caller saves.
+        /// </summary>
+        public static void Owe(ApplicationDbContext db, Subscription subscription, SubscriptionChargeNotice notice)
+        {
+            subscription.ChargeNotice = notice;
+            subscription.ChargeNoticeAttempts = 0;
+            subscription.ChargeNoticeAttemptedAt = null;
+            subscription.ChargeNoticeGeneration++;
+            var entry = db.Entry(subscription);
+            entry.Property(s => s.ChargeNotice).IsModified = true;
+            entry.Property(s => s.ChargeNoticeAttempts).IsModified = true;
+            entry.Property(s => s.ChargeNoticeAttemptedAt).IsModified = true;
+        }
+    }
+
     /// <summary>
     /// The shop and subscription work that follows a payment: order confirmations, invoices, credit notes and the
     /// subscription emails. Each run finds the due jobs in the database and runs each in a scope of its own, so work
@@ -106,13 +133,17 @@ namespace garge_api.Services
             done += await EachAsync("subscription activation email", ActivationsDueAsync,
                 (sp, s) => sp.GetRequiredService<ISubscriptionEmailService>().TrySendActivatedAsync(s.Id, s.Attempts, ct), ct);
             done += await EachAsync("subscription charge email", ChargeNoticesDueAsync,
-                (sp, s) => sp.GetRequiredService<ISubscriptionEmailService>().TrySendChargeNoticeAsync(s.Id, s.Notice, s.Attempts, ct), ct);
+                (sp, s) => sp.GetRequiredService<ISubscriptionEmailService>().TrySendChargeNoticeAsync(s.Id, s.Notice, s.Generation, s.Attempts, ct), ct);
+            await OnceAsync("give-up check", sp => AdminAlerts.AddGiveUpsAsync(sp.GetRequiredService<ApplicationDbContext>(), logger, ct), ct);
+            done += await EachAsync("admin alert", AlertsDueAsync, (sp, a) => AdminAlerts.TrySendAsync(sp, a.Key, a.Attempts, ct), ct);
             return done;
         }
 
         private record Due(int Id, int Attempts);
 
-        private record NoticeDue(int Id, SubscriptionChargeNotice Notice, int Attempts);
+        private record NoticeDue(int Id, SubscriptionChargeNotice Notice, int Generation, int Attempts);
+
+        private record AlertDue(string Key, int Attempts);
 
         private async Task<int> EachAsync<T>(string what, Func<ApplicationDbContext, CancellationToken, Task<List<T>>> due,
             Func<IServiceProvider, T, Task<bool>> run, CancellationToken ct)
@@ -200,12 +231,24 @@ namespace garge_api.Services
         {
             var now = DateTime.UtcNow;
             var subscriptions = await db.Subscriptions.AsNoTracking()
-                .Where(s => s.ChargeNotice != SubscriptionChargeNotice.None && s.ChargeNoticeAttempts < WorkRetry.MaxAttempts
+                .Where(s => (s.ChargeNotice == SubscriptionChargeNotice.StoppedForNonPayment
+                        || (s.ChargeNotice == SubscriptionChargeNotice.ChargeFailed && s.Status == SubscriptionStatus.Active))
+                    && s.ChargeNoticeAttempts < WorkRetry.MaxAttempts
                     && !db.Users.Any(u => u.Id == s.UserId && u.IsDeleted))
-                .Select(s => new { s.Id, s.ChargeNotice, s.ChargeNoticeAttempts, s.ChargeNoticeAttemptedAt })
+                .Select(s => new { s.Id, s.ChargeNotice, s.ChargeNoticeGeneration, s.ChargeNoticeAttempts, s.ChargeNoticeAttemptedAt })
                 .ToListAsync(ct);
             return subscriptions.Where(s => WorkRetry.Due(s.ChargeNoticeAttempts, s.ChargeNoticeAttemptedAt, now))
-                .Select(s => new NoticeDue(s.Id, s.ChargeNotice, s.ChargeNoticeAttempts)).ToList();
+                .Select(s => new NoticeDue(s.Id, s.ChargeNotice, s.ChargeNoticeGeneration, s.ChargeNoticeAttempts)).ToList();
+        }
+
+        private static async Task<List<AlertDue>> AlertsDueAsync(ApplicationDbContext db, CancellationToken ct)
+        {
+            var now = DateTime.UtcNow;
+            var alerts = await db.AdminAlerts.AsNoTracking()
+                .Where(a => a.SentAt == null && a.Attempts < WorkRetry.MaxAttempts)
+                .Select(a => new { a.Key, a.Attempts, a.AttemptedAt })
+                .ToListAsync(ct);
+            return alerts.Where(a => WorkRetry.Due(a.Attempts, a.AttemptedAt, now)).Select(a => new AlertDue(a.Key, a.Attempts)).ToList();
         }
     }
 

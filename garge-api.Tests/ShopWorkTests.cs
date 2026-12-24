@@ -81,10 +81,13 @@ public class ShopWorkTests
     }
 
     // The services the background work runs with in the app, over a database of their own per scope.
-    private static ServiceProvider Services(DbContextOptions<ApplicationDbContext> options, IEmailService email, IPdfRenderer? pdf = null)
+    private static ServiceProvider Services(DbContextOptions<ApplicationDbContext> options, IEmailService email, IPdfRenderer? pdf = null,
+        ISecurityNotifier? notifier = null, IVippsService? vipps = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddSingleton(notifier ?? new Mock<ISecurityNotifier>().Object);
+        services.AddSingleton(vipps ?? new Mock<IVippsService>().Object);
         services.AddScoped(_ => new ApplicationDbContext(options));
         services.AddSingleton(email);
         services.AddSingleton(pdf ?? Pdf().Object);
@@ -392,6 +395,125 @@ public class ShopWorkTests
         Assert.Equal(SubscriptionChargeNotice.None, (await check.Subscriptions.SingleAsync(s => s.Id == subId, Ct)).ChargeNotice);
     });
 
+    private static async Task<Mock<ISecurityNotifier>> AdminAsync(ApplicationDbContext db)
+    {
+        db.Users.Add(new User { Id = "admin-1", UserName = "admin", Email = "admin@example.com", FirstName = "Ada", LastName = "Admin" });
+        db.Roles.Add(new Microsoft.AspNetCore.Identity.IdentityRole { Id = "role-admin", Name = "Admin", NormalizedName = "ADMIN" });
+        await db.SaveChangesAsync(Ct);
+        db.UserRoles.Add(new Microsoft.AspNetCore.Identity.IdentityUserRole<string> { UserId = "admin-1", RoleId = "role-admin" });
+        await db.SaveChangesAsync(Ct);
+        var notifier = new Mock<ISecurityNotifier>();
+        notifier.Setup(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        return notifier;
+    }
+
+    [Fact]
+    public async Task AConfirmationThatGaveUp_TellsTheAdminsOnce() => await RunAsync(async options =>
+    {
+        int orderId;
+        Mock<ISecurityNotifier> notifier;
+        await using (var db = new ApplicationDbContext(options))
+        {
+            orderId = await SeedOrderAsync(db, OrderStatus.Reserved, attempts: WorkRetry.MaxAttempts, attemptedAt: DateTime.UtcNow.AddHours(-7));
+            notifier = await AdminAsync(db);
+        }
+        var email = new RecordingEmail();
+        await using var services = Services(options, email, notifier: notifier.Object);
+
+        await services.GetRequiredService<ShopWork>().RunAsync(Ct);
+        await services.GetRequiredService<ShopWork>().RunAsync(Ct);
+
+        Assert.Empty(email.Sent);
+        notifier.Verify(n => n.NotifyUserAsync("admin-1", It.IsAny<string>(), It.Is<string>(m => m.Contains($"order #{orderId}")),
+            It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+    });
+
+    [Fact]
+    public async Task AnInvoiceEmail_IsStillTriedLongAfterItsTriesRanOut_WithinTheWeek() => await RunAsync(async options =>
+    {
+        await using (var db = new ApplicationDbContext(options))
+        {
+            var orderId = await SeedOrderAsync(db, OrderStatus.Paid);
+            await db.Orders.Where(o => o.Id == orderId).ExecuteUpdateAsync(s => s.SetProperty(o => o.ConfirmationSentAt, DateTime.UtcNow), Ct);
+            db.Invoices.Add(new Invoice
+            {
+                OrderId = orderId, AmountInOre = 50000, IssuedAt = DateTime.UtcNow.AddDays(-2), PdfData = [1, 2, 3],
+                EmailAttempts = WorkRetry.MaxAttempts, EmailAttemptedAt = DateTime.UtcNow.AddHours(-7)
+            });
+            await db.SaveChangesAsync(Ct);
+        }
+        var email = new RecordingEmail();
+        await using var services = Services(options, email);
+
+        await services.GetRequiredService<ShopWork>().RunAsync(Ct);
+
+        Assert.Equal(1, InvoiceEmails(email));
+    });
+
+    [Fact]
+    public async Task AStoppedSubscriptionsActivation_SendsNoActivationEmail_AndTellsTheAdminsOnce() => await RunAsync(async options =>
+    {
+        await using var db = new ApplicationDbContext(options);
+        await SeedSubscriptionAsync(db, SubscriptionStatus.Stopped);
+        var notifier = await AdminAsync(db);
+        var vipps = new Mock<IVippsService>();
+        vipps.Setup(v => v.GetAgreementAsync("agr-work", It.IsAny<bool?>())).ReturnsAsync(new VippsAgreement { Id = "agr-work", Status = "ACTIVE" });
+        var push = new Mock<IWebPushService>();
+        push.Setup(p => p.SendAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        var call = new VippsWebhookCall(db, GargeVippsWebhooks.SubscriptionSlot, WebhookSettings, services =>
+        {
+            services.AddSingleton(vipps.Object);
+            services.AddSingleton(push.Object);
+        })
+        {
+            Body = JsonSerializer.Serialize(new { agreementId = "agr-work", msn = "msn-prod", eventId = "evt-stopped", eventType = "recurring.agreement-activated.v1", occurred = DateTime.UtcNow })
+        };
+        var email = new RecordingEmail();
+        await using var services = Services(options, email, notifier: notifier.Object, vipps: vipps.Object);
+
+        Assert.Equal(200, await call.Webhook());
+        await services.GetRequiredService<ShopWork>().RunAsync(Ct);
+        await services.GetRequiredService<ShopWork>().RunAsync(Ct);
+
+        Assert.Empty(email.Sent);
+        notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription", It.IsAny<string>(),
+            It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+    });
+
+    [Fact]
+    public async Task AFailureCountedWhileTheLastOneIsEmailed_GetsItsOwnEmail() => await RunAsync(async options =>
+    {
+        int subId;
+        await using (var db = new ApplicationDbContext(options))
+        {
+            subId = await SeedSubscriptionAsync(db, SubscriptionStatus.Active);
+            var sub = await db.Subscriptions.SingleAsync(Ct);
+            sub.ActivationEmailedAt = DateTime.UtcNow;
+            SubscriptionChargeNotices.Owe(db, sub, SubscriptionChargeNotice.ChargeFailed);
+            await db.SaveChangesAsync(Ct);
+        }
+        var email = new RecordingEmail();
+        email.HoldFirstSend();
+        await using var services = Services(options, email);
+
+        var sending = Task.Run(() => services.GetRequiredService<ShopWork>().RunAsync(Ct), Ct);
+        await email.FirstSendEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        // The webhook counts the next failure while the first email is out, with the notice values it loaded.
+        await using (var webhook = new ApplicationDbContext(options))
+        {
+            var sub = await webhook.Subscriptions.SingleAsync(s => s.Id == subId, Ct);
+            SubscriptionChargeNotices.Owe(webhook, sub, SubscriptionChargeNotice.ChargeFailed);
+            await webhook.SaveChangesAsync(Ct);
+        }
+        email.Release();
+        await sending;
+        await services.GetRequiredService<ShopWork>().RunAsync(Ct);
+
+        Assert.Equal(2, email.Sent.Count(s => s.Subject.Contains("payment failed")));
+    });
+
     [Fact]
     public async Task TheMigration_MarksWhatTheWebhookAlreadySent_AndLeavesPendingOrdersAndSubscriptionsToTheWork()
     {
@@ -414,7 +536,7 @@ public class ShopWorkTests
                 VALUES (1, 'u', 1, 'agr-pending', 0, now(), now()), (2, 'u', 1, 'agr-active', 1, now(), now());
                 """, Ct);
 
-            await migrator.MigrateAsync("20261224105335_ShopWorkInBackground", cancellationToken: Ct);
+            await migrator.MigrateAsync("20261224122635_ShopWorkInBackground", cancellationToken: Ct);
 
             Assert.Equal([1], await db.Orders.AsNoTracking().Where(o => o.ConfirmationSentAt == null).Select(o => o.Id).ToListAsync(Ct));
             Assert.Equal([1], await db.Subscriptions.AsNoTracking().Where(s => s.ActivationEmailedAt == null).Select(s => s.Id).ToListAsync(Ct));

@@ -14,9 +14,10 @@ namespace garge_api.Services
 
         /// <summary>
         /// Tries once to send the email <paramref name="notice"/> that a counted failed charge owes the subscriber, while it
-        /// is still owed and has had <paramref name="attemptsSeen"/> tries. Returns true when Brevo accepted it.
+        /// is still owed as generation <paramref name="generation"/> and has had <paramref name="attemptsSeen"/> tries.
+        /// Returns true when Brevo accepted it.
         /// </summary>
-        Task<bool> TrySendChargeNoticeAsync(int subscriptionId, Models.Subscription.SubscriptionChargeNotice notice, int attemptsSeen, CancellationToken ct = default);
+        Task<bool> TrySendChargeNoticeAsync(int subscriptionId, Models.Subscription.SubscriptionChargeNotice notice, int generation, int attemptsSeen, CancellationToken ct = default);
 
         /// <summary>
         /// Tells the subscriber of a price increase, and of their right to cancel at no cost.

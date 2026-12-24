@@ -124,6 +124,11 @@ namespace garge_api.Models.Subscription
         /// <summary>The email the last counted failed charge owes the subscriber, until Brevo accepts it.</summary>
         public SubscriptionChargeNotice ChargeNotice { get; set; }
 
+        /// <summary>
+        /// Raised each time <see cref="ChargeNotice"/> is set, so a try claimed for an earlier notice never clears a newer one.
+        /// </summary>
+        public int ChargeNoticeGeneration { get; set; }
+
         /// <summary>How many tries <see cref="ChargeNotice"/> has had. A new counted failure starts it over.</summary>
         public int ChargeNoticeAttempts { get; set; }
 

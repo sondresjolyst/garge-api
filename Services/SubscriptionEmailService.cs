@@ -68,23 +68,25 @@ namespace garge_api.Services
             return true;
         }
 
-        public async Task<bool> TrySendChargeNoticeAsync(int subscriptionId, SubscriptionChargeNotice notice, int attemptsSeen, CancellationToken ct = default)
+        public async Task<bool> TrySendChargeNoticeAsync(int subscriptionId, SubscriptionChargeNotice notice, int generation, int attemptsSeen, CancellationToken ct = default)
         {
             if (notice == SubscriptionChargeNotice.None) return false;
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             if (!await WorkRetry.ClaimAsync<Subscription>(db,
-                    s => s.Id == subscriptionId && s.ChargeNotice == notice && s.ChargeNoticeAttempts == attemptsSeen
-                        && !db.Users.Any(u => u.Id == s.UserId && u.IsDeleted),
+                    s => s.Id == subscriptionId && s.ChargeNotice == notice && s.ChargeNoticeGeneration == generation
+                        && s.ChargeNoticeAttempts == attemptsSeen && !db.Users.Any(u => u.Id == s.UserId && u.IsDeleted)
+                        // A stopped subscription is not told that the charge is tried again.
+                        && (notice == SubscriptionChargeNotice.StoppedForNonPayment || s.Status == SubscriptionStatus.Active),
                     s => s.ChargeNoticeAttempts, s => s.ChargeNoticeAttemptedAt, attemptsSeen, ct))
                 return false;
             var sent = notice == SubscriptionChargeNotice.StoppedForNonPayment
                 ? await SendStoppedForNonPaymentAsync(subscriptionId)
                 : await SendChargeFailedAsync(subscriptionId);
             if (!sent) return false;
-            // A failure counted while this email was sent starts the notice over, so that one is kept for its own email.
+            // A notice set while this email was sent has a new generation, so it is kept for its own email.
             await WorkRetry.SetAsync<Subscription, SubscriptionChargeNotice>(db,
-                s => s.Id == subscriptionId && s.ChargeNotice == notice && s.ChargeNoticeAttempts == attemptsSeen + 1,
+                s => s.Id == subscriptionId && s.ChargeNoticeGeneration == generation,
                 s => s.ChargeNotice, SubscriptionChargeNotice.None, CancellationToken.None);
             return true;
         }

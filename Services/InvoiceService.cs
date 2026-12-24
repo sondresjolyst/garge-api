@@ -181,7 +181,10 @@ namespace garge_api.Services
         // Where a sales document is emailed. A deleted account has no address, so its documents are stored and not sent.
         private static string? Recipient(User? user) => user is { IsDeleted: false } ? user.Email : null;
 
-        /// <summary>How long the retry job keeps sending an invoice email that Brevo did not accept.</summary>
+        /// <summary>
+        /// How long the background work keeps trying the email of an invoice, credit note or VAT correction, at most six
+        /// hours apart. Then the admins are told to send it by hand.
+        /// </summary>
         internal static readonly TimeSpan EmailRetryFor = TimeSpan.FromDays(7);
 
         // Claims the next try of a document's email, so two instances never send it twice. On an invoice that replaces
@@ -194,9 +197,10 @@ namespace garge_api.Services
                 i => i.EmailAttempts, i => i.EmailAttemptedAt, seen, ct);
         }
 
-        // The documents whose email is due, of the candidates read with their tries.
+        // The documents whose email is due, of the candidates read with their tries. A sales document has to reach the
+        // buyer (bokføringsforskriften § 5-2-1), so its email is tried by age, never given up on by count.
         private static List<int> EmailDue(IEnumerable<(int Id, int Attempts, DateTime? AttemptedAt)> candidates, DateTime now) =>
-            candidates.Where(c => WorkRetry.Due(c.Attempts, c.AttemptedAt, now)).Select(c => c.Id).ToList();
+            candidates.Where(c => WorkRetry.BackedOff(c.Attempts, c.AttemptedAt, now)).Select(c => c.Id).ToList();
 
         // Emails an invoice with its PDF, and records it once Brevo accepts it. A failed email never fails the invoice.
         private async Task EmailInvoiceAsync(ApplicationDbContext db, Invoice invoice, string? buyerEmail, AppSettings settings, string html)
@@ -329,13 +333,13 @@ namespace garge_api.Services
                     .ToList();
                 // VAT corrections whose PDFs or email did not go through.
                 // The tries of a correction email are counted on its new invoice.
+                var since = now - EmailRetryFor;
                 corrections = EmailDue((await db.Invoices.AsNoTracking()
-                    .Where(i => i.VatCorrectedAt != null && i.VatCorrectionEmailedAt == null && i.VatCorrectedAt <= cutoff)
+                    .Where(i => i.VatCorrectedAt != null && i.VatCorrectionEmailedAt == null && i.VatCorrectedAt <= cutoff && i.VatCorrectedAt >= since)
                     .Join(db.Invoices.AsNoTracking(), o => (int?)o.Id, r => r.ReplacesInvoiceId,
                         (o, r) => new { o.Id, r.EmailAttempts, r.EmailAttemptedAt })
                     .ToListAsync(ct)).Select(i => (i.Id, i.EmailAttempts, i.EmailAttemptedAt)), now);
                 // Refund credit notes whose PDF or email did not go through.
-                var since = DateTime.UtcNow - EmailRetryFor;
                 refundNotes = EmailDue((await db.Invoices.AsNoTracking()
                     .Where(i => i.ForRefund && (i.PdfData.Length == 0 || i.EmailedAt == null) && i.IssuedAt >= since && i.IssuedAt <= cutoff)
                     .Select(i => new { i.Id, i.EmailAttempts, i.EmailAttemptedAt })

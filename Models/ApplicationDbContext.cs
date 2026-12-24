@@ -77,6 +77,7 @@ namespace garge_api.Models
         public DbSet<AccountConsent> AccountConsents { get; set; }
         public DbSet<ConsentRequirement> ConsentRequirements { get; set; }
         public DbSet<SignUpMailLog> SignUpMailLogs { get; set; }
+        public DbSet<AdminAlert> AdminAlerts { get; set; }
 
         /// <summary>
         /// Lets migrations use <see cref="NonTransactionalSqlOperation"/>. The replacement only takes effect on

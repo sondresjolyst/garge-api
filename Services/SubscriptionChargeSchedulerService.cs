@@ -51,8 +51,6 @@ namespace garge_api.Services
 
                 var cutoff = DateTime.UtcNow + Lookahead;
 
-                var email = scope.ServiceProvider.GetRequiredService<ISubscriptionEmailService>();
-
                 // A subscription still open after its account is deleted is stopped here, and its agreement is stopped
                 // below with the others.
                 foreach (var sub in await SubscriptionAgreementStops.StopOpenOfDeletedAccountsAsync(db, stoppingToken))
@@ -181,7 +179,7 @@ namespace garge_api.Services
                 }
 
                 // Subscriptions that reached the attempt limit through charges that failed at Vipps.
-                await StopUnpaidAsync(db, vipps, email, stoppingToken);
+                await StopUnpaidAsync(db, vipps, stoppingToken);
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
@@ -300,7 +298,7 @@ namespace garge_api.Services
         }
 
         // Active subscriptions whose last charge attempt failed, where the webhook could not cancel the agreement.
-        private async Task StopUnpaidAsync(ApplicationDbContext db, IVippsService vipps, ISubscriptionEmailService email, CancellationToken stoppingToken)
+        private async Task StopUnpaidAsync(ApplicationDbContext db, IVippsService vipps, CancellationToken stoppingToken)
         {
             var unpaid = await db.Subscriptions
                 .Where(s => s.Status == SubscriptionStatus.Active && s.FailedChargeAttempts >= SubscriptionCharges.MaxAttempts)
@@ -313,11 +311,10 @@ namespace garge_api.Services
                     && !UnknownForLong(await SubscriptionAgreementStops.EndedStatusAsync(vipps, sub, _logger), sub.NextChargeDate ?? sub.UpdatedAt)) continue;
                 sub.Status = SubscriptionStatus.Stopped;
                 sub.UpdatedAt = DateTime.UtcNow;
+                // The background work sends the stop email, in place of a payment failed email still owed.
+                SubscriptionChargeNotices.Owe(db, sub, SubscriptionChargeNotice.StoppedForNonPayment);
                 await db.SaveChangesAsync(stoppingToken);
                 _logger.LogInformation("ChargeScheduler: stopped unpaid subscription {SubId}", sub.Id);
-
-                try { await email.SendStoppedForNonPaymentAsync(sub.Id); }
-                catch (Exception ex) { _logger.LogError(ex, "Stopped-for-non-payment email failed for subscription {SubscriptionId}", sub.Id); }
             }
         }
     }

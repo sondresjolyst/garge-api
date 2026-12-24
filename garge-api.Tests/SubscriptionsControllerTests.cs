@@ -392,6 +392,19 @@ public class SubscriptionsControllerTests : ControllerTestBase
         Assert.Null(updated.StartDate);
     }
 
+    // The background work's send of the admin alerts the webhook saved, over the test's database.
+    private static async Task SendAdminAlertsAsync(ApplicationDbContext db, Mock<IVippsService>? vipps, Mock<ISecurityNotifier> notifier)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(db);
+        services.AddSingleton((vipps ?? MockVipps()).Object);
+        services.AddSingleton(notifier.Object);
+        await using var provider = services.BuildServiceProvider();
+        foreach (var alert in await db.AdminAlerts.AsNoTracking().Where(a => a.SentAt == null).ToListAsync(TestContext.Current.CancellationToken))
+            await AdminAlerts.TrySendAsync(provider, alert.Key, alert.Attempts, TestContext.Current.CancellationToken);
+    }
+
     private static async Task<Mock<ISecurityNotifier>> AdminNotifierAsync(ApplicationDbContext db)
     {
         db.Roles.Add(new Microsoft.AspNetCore.Identity.IdentityRole { Id = "role-admin", Name = "Admin", NormalizedName = "ADMIN" });
@@ -426,6 +439,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
             occurred = DateTime.UtcNow, chargeId = "chr-late", amount = 5900, amountCaptured = 5900
         }));
         Assert.Equal(200, await ctrl.Webhook());
+        await SendAdminAlertsAsync(db, null, notifier);
 
         notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription",
             It.Is<string>(m => m.Contains(expected) && m.Contains($"subscription #{sub.Id}")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
@@ -451,6 +465,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
             eventType = "recurring.agreement-activated.v1", occurred = DateTime.UtcNow
         }));
         Assert.Equal(200, await ctrl.Webhook());
+        await SendAdminAlertsAsync(db, vipps, notifier);
 
         notifier.Verify(n => n.NotifyUserAsync(It.IsAny<string>(), "Vipps event for a stopped subscription", It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Exactly(alerts));
     }
@@ -471,6 +486,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
             occurred = DateTime.UtcNow, chargeId = "chr-ok", amount = 5900
         }));
         Assert.Equal(200, await ctrl.Webhook());
+        await SendAdminAlertsAsync(db, null, notifier);
 
         notifier.Verify(n => n.NotifyUserAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -1607,6 +1623,21 @@ public class SubscriptionsControllerTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task Webhook_Capture_ClearsTheEmailTheFailureOwed()
+    {
+        using var db = CreateDbContext();
+        var due = Utc(2026, 3, 5);
+        var sub = await ChargingSubAsync(db, start: Utc(2026, 1, 5), next: due, failedAttempts: 1);
+        sub.ChargeNotice = SubscriptionChargeNotice.ChargeFailed;
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var body = ChargeEvent("agr_charge", VippsEvents.ChargeCaptured, SubscriptionCharges.Key(sub.Id, due, 1), Utc(2026, 3, 12), "evt-clear-notice");
+        Assert.Equal(200, await SendChargeEventAsync(db, body));
+
+        Assert.Equal(SubscriptionChargeNotice.None, (await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).ChargeNotice);
+    }
+
+    [Fact]
     public async Task Webhook_FailureOfAnOldPeriod_IsNotCounted()
     {
         using var db = CreateDbContext();
@@ -1991,6 +2022,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
             eventType = "recurring.agreement-activated.v1", occurred = DateTime.UtcNow
         }));
         Assert.Equal(200, await ctrl.Webhook());
+        await SendAdminAlertsAsync(db, vipps, notifier);
 
         var updated = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
         Assert.Equal(SubscriptionStatus.Stopped, updated.Status);
@@ -2093,6 +2125,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
             occurred = DateTime.UtcNow, chargeId = "chr-1", amount = 5900, amountCaptured = 5900
         }));
         Assert.Equal(200, await ctrl.Webhook());
+        await SendAdminAlertsAsync(db, vipps, notifier);
 
         notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription",
             It.Is<string>(m => m.Contains($"subscription #{sub.Id}, whose account is deleted") && m.Contains("Check whether it has to be refunded")),
