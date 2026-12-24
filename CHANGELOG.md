@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.26.1](https://github.com/sondresjolyst/garge-api/compare/v2.26.0...v2.26.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **account:** erase personal data left after account deletion ([#625](https://github.com/sondresjolyst/garge-api/issues/625)) ([4139798](https://github.com/sondresjolyst/garge-api/commit/4139798751d6a49ff0e932ecd7b6c64b3e7132b6)), closes [#534](https://github.com/sondresjolyst/garge-api/issues/534)
+* **invoice:** only make the PDF of an invoice that has none ([#629](https://github.com/sondresjolyst/garge-api/issues/629)) ([1dbd18a](https://github.com/sondresjolyst/garge-api/commit/1dbd18a3ac5bd9cfbe31a60c4bdeccdb25b12666)), closes [#627](https://github.com/sondresjolyst/garge-api/issues/627)
+* **migrations:** fill RestingAtTime nulls without a column default on revert ([#630](https://github.com/sondresjolyst/garge-api/issues/630)) ([a89bdc2](https://github.com/sondresjolyst/garge-api/commit/a89bdc21cf9c4b9ff8800b58a02f0829bf2ffc64)), closes [#620](https://github.com/sondresjolyst/garge-api/issues/620)
+
 ## [2.26.0](https://github.com/sondresjolyst/garge-api/compare/v2.25.1...v2.26.0) (2026-12-23)
 
 
