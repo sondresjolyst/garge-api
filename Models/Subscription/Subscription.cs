@@ -11,6 +11,14 @@ namespace garge_api.Models.Subscription
         Expired = 3
     }
 
+    /// <summary>The email a counted failed charge owes the subscriber.</summary>
+    public enum SubscriptionChargeNotice
+    {
+        None = 0,
+        ChargeFailed = 1,
+        StoppedForNonPayment = 2
+    }
+
     public class Subscription
     {
         [Key]
@@ -103,6 +111,29 @@ namespace garge_api.Models.Subscription
         /// stopped from here, so they are told once. Cleared with the mark.
         /// </summary>
         public DateTime? AgreementStopAlertedAt { get; set; }
+
+        /// <summary>When Brevo accepted the activation email. Null until it does, and the background work sends it.</summary>
+        public DateTime? ActivationEmailedAt { get; set; }
+
+        /// <summary>How many tries the activation email has had. Each try is claimed by raising it.</summary>
+        public int ActivationEmailAttempts { get; set; }
+
+        /// <summary>When the last try of the activation email started.</summary>
+        public DateTime? ActivationEmailAttemptedAt { get; set; }
+
+        /// <summary>The email the last counted failed charge owes the subscriber, until Brevo accepts it.</summary>
+        public SubscriptionChargeNotice ChargeNotice { get; set; }
+
+        /// <summary>
+        /// Raised each time <see cref="ChargeNotice"/> is set, so a try claimed for an earlier notice never clears a newer one.
+        /// </summary>
+        public int ChargeNoticeGeneration { get; set; }
+
+        /// <summary>How many tries <see cref="ChargeNotice"/> has had. A new counted failure starts it over.</summary>
+        public int ChargeNoticeAttempts { get; set; }
+
+        /// <summary>When the last try of <see cref="ChargeNotice"/> started.</summary>
+        public DateTime? ChargeNoticeAttemptedAt { get; set; }
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 

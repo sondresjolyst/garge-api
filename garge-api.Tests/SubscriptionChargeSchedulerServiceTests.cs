@@ -369,7 +369,8 @@ public class SubscriptionChargeSchedulerServiceTests
             It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
         await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
         Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
-        Email.Verify(e => e.SendStoppedForNonPaymentAsync(sub.Id), Times.Once);
+        // The background work sends the stop email, with its retries.
+        Assert.Equal(SubscriptionChargeNotice.StoppedForNonPayment, sub.ChargeNotice);
     }
 
     [Fact]
@@ -384,7 +385,7 @@ public class SubscriptionChargeSchedulerServiceTests
         await svc.ScheduleDueChargesAsync(CancellationToken.None);
         await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
         Assert.Equal(SubscriptionStatus.Active, sub.Status);
-        Email.Verify(e => e.SendStoppedForNonPaymentAsync(It.IsAny<int>()), Times.Never);
+        Assert.Equal(SubscriptionChargeNotice.None, sub.ChargeNotice);
 
         await svc.ScheduleDueChargesAsync(CancellationToken.None);
         await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
@@ -523,8 +524,8 @@ public class SubscriptionChargeSchedulerServiceTests
             await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
             Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
             Assert.Null(sub.AgreementStopRequestedAt);
+            Assert.Equal(SubscriptionChargeNotice.None, sub.ChargeNotice);
         }
-        Email.Verify(e => e.SendStoppedForNonPaymentAsync(It.IsAny<int>()), Times.Never);
     }
 
     [Fact]
@@ -952,7 +953,7 @@ public class SubscriptionChargeSchedulerServiceTests
         await db.Entry(sub).ReloadAsync(TestContext.Current.CancellationToken);
         Assert.Equal(SubscriptionStatus.Stopped, sub.Status);
         Assert.Null(sub.AgreementStopRequestedAt);
-        Email.Verify(e => e.SendStoppedForNonPaymentAsync(It.IsAny<int>()), Times.Never);
+        Assert.Equal(SubscriptionChargeNotice.None, sub.ChargeNotice);
     }
 
     [Fact]

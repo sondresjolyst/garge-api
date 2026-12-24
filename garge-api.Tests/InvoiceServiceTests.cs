@@ -824,6 +824,7 @@ public class InvoiceServiceTests
         email.Setup(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<EmailAttachment>?>()))
             .ReturnsAsync(true);
         note.IssuedAt = DateTime.UtcNow.AddHours(-1);
+        note.EmailAttemptedAt = note.IssuedAt;
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         await svc.RetryMissingPdfsAsync();
 
@@ -1041,6 +1042,7 @@ public class InvoiceServiceTests
     {
         var invoice = await db.Invoices.SingleAsync(i => i.Id == invoiceId, TestContext.Current.CancellationToken);
         invoice.IssuedAt -= by;
+        invoice.EmailAttemptedAt -= by;
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
     }
 
@@ -1135,6 +1137,7 @@ public class InvoiceServiceTests
         Assert.Null(saved.VatCorrectionEmailedAt);
 
         saved.VatCorrectedAt = DateTime.UtcNow - InvoiceService.PdfRetryAfter - TimeSpan.FromMinutes(1);
+        (await db.Invoices.SingleAsync(i => i.ReplacesInvoiceId == original.Id, TestContext.Current.CancellationToken)).EmailAttemptedAt = saved.VatCorrectedAt;
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         await svc.RetryMissingPdfsAsync();
 

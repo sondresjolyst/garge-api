@@ -1,4 +1,5 @@
 using garge_api.Models;
+using garge_api.Models.Admin;
 using garge_api.Models.Subscription;
 using Microsoft.EntityFrameworkCore;
 
@@ -8,10 +9,8 @@ namespace garge_api.Services
     public class SubscriptionWebhookHandler(
         ApplicationDbContext db,
         IVippsService vipps,
-        IInvoiceService invoice,
-        ISubscriptionEmailService subEmail,
+        ShopWorkSignal work,
         IWebPushService push,
-        ISecurityNotifier notifier,
         ILogger<SubscriptionWebhookHandler> logger) : IVippsRecurringWebhookHandler
     {
         public async Task<VippsWebhookOutcome> HandleAsync(VippsWebhookDelivery<VippsRecurringEvent> delivery, CancellationToken cancellationToken)
@@ -91,6 +90,8 @@ namespace garge_api.Services
                             subscription.NextChargeDate = next;
                             subscription.FailedChargeAttempts = 0;
                             subscription.LastChargeFailureReason = null;
+                            // The charge went through, so an email about its failure is no longer owed.
+                            subscription.ChargeNotice = SubscriptionChargeNotice.None;
                         }
                     }
                     else if (subscription.NextChargeDate == null)
@@ -124,6 +125,9 @@ namespace garge_api.Services
                                 logger.LogError(ex, "Vipps agreement cancel failed for subscription {SubscriptionId} after its last failed charge", subscription.Id);
                             }
                         }
+                        SubscriptionChargeNotices.Owe(db, subscription, subscription.Status == SubscriptionStatus.Stopped
+                            ? SubscriptionChargeNotice.StoppedForNonPayment
+                            : SubscriptionChargeNotice.ChargeFailed);
                     }
                     else
                     {
@@ -137,66 +141,38 @@ namespace garge_api.Services
                     break;
             }
 
+            // The charge's invoice is recorded with the event, and the background work makes its PDF and emails it.
+            if (payload.EventType == VippsEvents.ChargeCaptured && !string.IsNullOrEmpty(payload.ChargeId))
+                await RecordChargeInvoiceAsync(subscription, payload.ChargeId, payload.AmountCaptured ?? payload.Amount, occurred ?? DateTime.UtcNow, cancellationToken);
+
+            // The admins are told by the background work, which reads the agreement first. The alert is saved with the event.
+            if ((wasStopped || ownerDeleted) && payload.EventType is VippsEvents.AgreementActivated or VippsEvents.ChargeCaptured)
+                AddStoppedAlert(subscription, payload, eventId, ownerDeleted);
+
             subscription.UpdatedAt = DateTime.UtcNow;
-            return VippsWebhookOutcome.Applied(async _ =>
+            return VippsWebhookOutcome.Applied(_ =>
             {
-                await AfterCommitAsync(subscription, payload, occurred, wasActive, chargeFailureCounted);
-                if ((wasStopped || ownerDeleted) && payload.EventType is VippsEvents.AgreementActivated or VippsEvents.ChargeCaptured)
-                    await AlertStoppedAsync(subscription, payload, ownerDeleted);
+                AfterCommit(subscription, payload, wasActive, chargeFailureCounted);
+                return Task.CompletedTask;
             });
         }
 
-        private async Task AfterCommitAsync(Subscription subscription, VippsRecurringEvent payload, DateTime? occurred, bool wasActive, bool chargeFailureCounted)
+        // The emails and the invoice PDF are sent by the background work, so the webhook answers at once. It finds them
+        // from the subscription's state, also after a crash between the commit and this nudge.
+        private void AfterCommit(Subscription subscription, VippsRecurringEvent payload, bool wasActive, bool chargeFailureCounted)
         {
             logger.LogInformation("Webhook: agreement {AgreementId} -> {EventType}",
                 payload.AgreementId, payload.EventType);
+            work.Nudge();
 
             if (!wasActive && subscription.Status == SubscriptionStatus.Active)
             {
-                try { await subEmail.SendActivatedAsync(subscription.Id); }
-                catch (Exception ex) { logger.LogError(ex, "Activation email failed for subscription {SubscriptionId}", subscription.Id); }
-
                 _ = SafePushAsync(subscription.UserId, "Subscription active",
                     "Your Garge subscription is confirmed.");
             }
 
-            if (payload.EventType == VippsEvents.ChargeCaptured && !string.IsNullOrEmpty(payload.ChargeId))
-            {
-                var product = await db.Products.FindAsync(subscription.ProductId);
-                if (product != null)
-                {
-                    // The invoice shows what Vipps captured. Without an amount in the event it falls
-                    // back to what the scheduler charges for this subscription on the capture date.
-                    var amountInOre = payload.AmountCaptured ?? payload.Amount;
-                    if (amountInOre == null)
-                    {
-                        var notices = await db.PriceChangeNotices
-                            .Include(n => n.PriceChange)
-                            .Where(n => n.SubscriptionId == subscription.Id && n.AppliedAt == null)
-                            .ToListAsync();
-                        amountInOre = SubscriptionPricing.UnitPriceFor(subscription, notices, occurred ?? DateTime.UtcNow) * subscription.Quantity;
-                    }
-                    try
-                    {
-                        await invoice.GenerateForSubscriptionChargeAsync(
-                            subscription.Id,
-                            payload.ChargeId,
-                            amountInOre.Value,
-                            occurred ?? DateTime.UtcNow);
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogError(ex, "Subscription invoice generation failed for subscription {SubscriptionId} charge {ChargeId}",
-                            subscription.Id, payload.ChargeId);
-                    }
-                }
-            }
-
             if (chargeFailureCounted && subscription.Status == SubscriptionStatus.Stopped)
             {
-                try { await subEmail.SendStoppedForNonPaymentAsync(subscription.Id); }
-                catch (Exception ex) { logger.LogError(ex, "Stopped-for-non-payment email failed for subscription {SubscriptionId}", subscription.Id); }
-
                 _ = SafePushAsync(subscription.UserId, "Subscription stopped",
                     subscription.LastChargeFailureReason == SubscriptionCharges.AmountTooHigh
                         ? "The charge was above the maximum amount approved in Vipps, so your Garge subscription has been stopped. You can subscribe again under Billing."
@@ -204,9 +180,6 @@ namespace garge_api.Services
             }
             else if (chargeFailureCounted)
             {
-                try { await subEmail.SendChargeFailedAsync(subscription.Id); }
-                catch (Exception ex) { logger.LogError(ex, "Charge-failed email failed for subscription {SubscriptionId}", subscription.Id); }
-
                 _ = SafePushAsync(subscription.UserId, "Payment failed",
                     subscription.LastChargeFailureReason == SubscriptionCharges.AmountTooHigh
                         ? "The charge for your Garge subscription is above the maximum amount you approved. Approve the new amount in the Vipps app."
@@ -214,38 +187,47 @@ namespace garge_api.Services
             }
         }
 
-        // A stopped subscription, or one of a deleted account, should never be activated or charged again. The
-        // admins are told, so a captured charge can be refunded by hand. Nothing is refunded here.
-        private async Task AlertStoppedAsync(Subscription subscription, VippsRecurringEvent payload, bool ownerDeleted)
+        // Adds the invoice of a captured charge, without its PDF, unless the charge has one.
+        private async Task RecordChargeInvoiceAsync(Subscription subscription, string chargeId, int? amountInOre, DateTime occurredAt, CancellationToken ct)
         {
-            // An activation after a stop that went through needs no one. The alert goes out when the agreement is
-            // active at Vipps, or cannot be read.
-            if (payload.EventType == VippsEvents.AgreementActivated)
+            if (await db.Invoices.AnyAsync(i => i.VippsChargeId == chargeId, ct)) return;
+            var product = await db.Products.FindAsync([subscription.ProductId], ct);
+            if (product == null) return;
+
+            // The invoice shows what Vipps captured. Without an amount in the event it falls back to what the
+            // scheduler charges for this subscription on the capture date.
+            if (amountInOre == null)
             {
-                try
-                {
-                    var status = (await vipps.GetAgreementAsync(subscription.VippsAgreementId, subscription.IsTest))?.Status;
-                    if (status is not null and not "ACTIVE") return;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "Reading the agreement of stopped subscription {SubscriptionId} failed", subscription.Id);
-                }
+                var notices = await db.PriceChangeNotices
+                    .Include(n => n.PriceChange)
+                    .Where(n => n.SubscriptionId == subscription.Id && n.AppliedAt == null)
+                    .ToListAsync(ct);
+                amountInOre = SubscriptionPricing.UnitPriceFor(subscription, notices, occurredAt) * subscription.Quantity;
             }
+
+            await db.Entry(subscription).Reference(s => s.User).LoadAsync(ct);
+            // A charge that comes before the activation filled in the address fetches it now. A deleted account's
+            // address was erased, and a late charge must not bring it back.
+            if (string.IsNullOrEmpty(subscription.BillingAddress) && subscription.User is { IsDeleted: false })
+                await TryPopulateBillingAddressAsync(subscription, subscription.VippsAgreementId);
+
+            var settings = await db.AppSettings.FindAsync([1], ct) ?? new AppSettings();
+            db.Invoices.Add(InvoiceService.NewChargeInvoice(subscription, chargeId, amountInOre.Value, occurredAt, settings));
+        }
+
+        // A stopped subscription, or one of a deleted account, should never be activated or charged again. The
+        // admins are told, so a captured charge can be refunded by hand. Nothing is refunded here. An activation is
+        // reported only while the agreement is still active at Vipps, which the background work reads before it sends.
+        private void AddStoppedAlert(Subscription subscription, VippsRecurringEvent payload, string eventId, bool ownerDeleted)
+        {
             var amount = payload.AmountCaptured ?? payload.Amount;
             var which = ownerDeleted ? "whose account is deleted" : "which is stopped";
-            var message = payload.EventType == VippsEvents.ChargeCaptured
-                ? $"Vipps captured {(amount is int ore ? $"{MoneyFormat.Nok(ore)} kr" : "a charge")} for subscription #{subscription.Id}, {which}. Check whether it has to be refunded."
-                : $"Vipps activated the agreement of subscription #{subscription.Id}, {which}. The agreement is being stopped. Check whether its initial charge has to be refunded.";
-            try
-            {
-                if (!await notifier.NotifyAdminsAsync(db, "Vipps event for a stopped subscription", message, $"garge-stopped-sub-{subscription.Id}"))
-                    logger.LogError("The alert for stopped subscription {SubscriptionId} reached no admin", subscription.Id);
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "Could not tell the admins about stopped subscription {SubscriptionId}", subscription.Id);
-            }
+            var activated = payload.EventType == VippsEvents.AgreementActivated;
+            var message = activated
+                ? $"Vipps activated the agreement of subscription #{subscription.Id}, {which}. The agreement is being stopped. Check whether its initial charge has to be refunded."
+                : $"Vipps captured {(amount is int ore ? $"{MoneyFormat.Nok(ore)} kr" : "a charge")} for subscription #{subscription.Id}, {which}. Check whether it has to be refunded.";
+            AdminAlerts.Add(db, $"stopped-sub:{subscription.Id}:{eventId}", "Vipps event for a stopped subscription", message,
+                activated ? subscription.Id : null);
         }
 
         // The agreement has ended in Vipps, so a stop still waiting here is done, however it was stopped.

@@ -70,10 +70,22 @@ namespace garge_api.Models.Shop
         public DateTime? EmailedAt { get; set; }
 
         /// <summary>
+        /// How many tries the email has had. Each try is claimed by raising it. On an invoice that replaces another,
+        /// it counts the tries of the VAT correction email.
+        /// </summary>
+        public int EmailAttempts { get; set; }
+
+        /// <summary>When the last try of the email started.</summary>
+        public DateTime? EmailAttemptedAt { get; set; }
+
+        /// <summary>
         /// When the PDF was last tried. A row with no PDF is a sale whose PDF failed or is being made,
         /// and the retry job makes it again after a while.
         /// </summary>
         public DateTime? PdfAttemptedAt { get; set; }
+
+        /// <summary>How many times the PDF was tried. The wait before the next try grows with it.</summary>
+        public int PdfAttempts { get; set; }
 
         public DateTime IssuedAt { get; set; } = DateTime.UtcNow;
 

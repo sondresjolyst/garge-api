@@ -16,7 +16,7 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261223234813_InvoiceBuyerSnapshot";
+    public override string LastMigrationId => "20261224124747_ShopWorkInBackground";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -564,6 +564,42 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("Id");
 
                 b.ToTable("UserProfiles");
+            });
+
+        modelBuilder.Entity("garge_api.Models.Admin.AdminAlert", b =>
+            {
+                b.Property<string>("Key")
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
+                b.Property<int?>("AgreementOfSubscriptionId")
+                    .HasColumnType("integer");
+
+                b.Property<DateTime?>("AttemptedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<int>("Attempts")
+                    .HasColumnType("integer");
+
+                b.Property<DateTime>("CreatedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("Message")
+                    .IsRequired()
+                    .HasMaxLength(2000)
+                    .HasColumnType("character varying(2000)");
+
+                b.Property<DateTime?>("SentAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("Title")
+                    .IsRequired()
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
+                b.HasKey("Key");
+
+                b.ToTable("AdminAlerts");
             });
 
         modelBuilder.Entity("garge_api.Models.Admin.AppSettings", b =>
@@ -1789,6 +1825,12 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                 b.Property<int?>("CreditsInvoiceId")
                     .HasColumnType("integer");
 
+                b.Property<DateTime?>("EmailAttemptedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<int>("EmailAttempts")
+                    .HasColumnType("integer");
+
                 b.Property<DateTime?>("EmailedAt")
                     .HasColumnType("timestamp with time zone");
 
@@ -1806,6 +1848,9 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<DateTime?>("PdfAttemptedAt")
                     .HasColumnType("timestamp with time zone");
+
+                b.Property<int>("PdfAttempts")
+                    .HasColumnType("integer");
 
                 b.Property<byte[]>("PdfData")
                     .IsRequired()
@@ -1870,6 +1915,15 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<int>("CapturedInOre")
                     .HasColumnType("integer");
+
+                b.Property<DateTime?>("ConfirmationAttemptedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<int>("ConfirmationAttempts")
+                    .HasColumnType("integer");
+
+                b.Property<DateTime?>("ConfirmationSentAt")
+                    .HasColumnType("timestamp with time zone");
 
                 b.Property<DateTime>("CreatedAt")
                     .HasColumnType("timestamp with time zone");
@@ -2146,6 +2200,15 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
 
                 NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(id);
 
+                b.Property<DateTime?>("ActivationEmailAttemptedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<int>("ActivationEmailAttempts")
+                    .HasColumnType("integer");
+
+                b.Property<DateTime?>("ActivationEmailedAt")
+                    .HasColumnType("timestamp with time zone");
+
                 b.Property<DateTime?>("AgreementStopAlertedAt")
                     .HasColumnType("timestamp with time zone");
 
@@ -2166,6 +2229,18 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("BuyerName")
                     .HasMaxLength(101)
                     .HasColumnType("character varying(101)");
+
+                b.Property<int>("ChargeNotice")
+                    .HasColumnType("integer");
+
+                b.Property<DateTime?>("ChargeNoticeAttemptedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<int>("ChargeNoticeAttempts")
+                    .HasColumnType("integer");
+
+                b.Property<int>("ChargeNoticeGeneration")
+                    .HasColumnType("integer");
 
                 b.Property<DateTime?>("ConsentAcceptedAt")
                     .HasColumnType("timestamp with time zone");

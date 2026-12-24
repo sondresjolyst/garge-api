@@ -153,7 +153,10 @@ namespace garge_api
             builder.Services.AddHostedService<DeletedUserPurgeService>();
             builder.Services.AddScoped<IInvoiceService, InvoiceService>();
             builder.Services.AddScoped<IVatThresholdService, VatThresholdService>();
-            builder.Services.AddHostedService<InvoicePdfRetryService>();
+            builder.Services.Configure<ShopWorkOptions>(builder.Configuration.GetSection("ShopWork"));
+            builder.Services.AddSingleton<ShopWorkSignal>();
+            builder.Services.AddSingleton<ShopWork>();
+            builder.Services.AddHostedService<ShopWorkService>();
             builder.Services.AddScoped<IAnonymizationService, AnonymizationService>();
             builder.Services.AddScoped<IOrderEmailService, OrderEmailService>();
             builder.Services.AddScoped<ISubscriptionEmailService, SubscriptionEmailService>();

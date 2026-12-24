@@ -28,39 +28,58 @@ namespace garge_api.Services
             _logger = logger;
         }
 
-        public async Task SendOrderConfirmedAsync(int orderId, CancellationToken ct = default)
+        public async Task<bool> TrySendOrderConfirmedAsync(int orderId, int attemptsSeen, CancellationToken ct = default)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
+            // A deleted account has no address to send to.
+            if (!await WorkRetry.ClaimAsync<Order>(db,
+                    o => o.Id == orderId && o.ConfirmationSentAt == null && o.ConfirmationAttempts == attemptsSeen
+                        && (o.Status == OrderStatus.Reserved || o.Status == OrderStatus.Paid)
+                        && !db.Users.Any(u => u.Id == o.UserId && u.IsDeleted),
+                    o => o.ConfirmationAttempts, o => o.ConfirmationAttemptedAt, attemptsSeen, ct))
+                return false;
+
             var order = await db.Orders
                 .Include(o => o.User)
                 .Include(o => o.OrderItems).ThenInclude(i => i.ShopItem)
-                .FirstOrDefaultAsync(o => o.Id == orderId, ct);
+                .FirstAsync(o => o.Id == orderId, ct);
 
-            if (order?.User?.Email == null)
+            if (order.User?.Email == null)
             {
-                _logger.LogWarning("Order {OrderId} missing user/email — confirmation email skipped", orderId);
-                return;
+                _logger.LogWarning("Order {OrderId} has no user email, so the confirmation is not sent", orderId);
+                return false;
             }
 
-            var settings = await db.AppSettings.FindAsync(1) ?? new AppSettings();
+            var settings = await db.AppSettings.FindAsync([1], ct) ?? new AppSettings();
             var attachments = await WithdrawalFormAsync(order, settings, ct);
             var html = BuildHtml(order, settings, attachments.Count > 0);
 
+            bool accepted;
             try
             {
-                await _emailService.SendEmailAsync(
+                accepted = await _emailService.SendEmailAsync(
                     order.User.Email,
                     $"Order #{order.Id} confirmed — {settings.CompanyName}",
                     html,
                     attachments);
-                _logger.LogInformation("Order confirmation email sent for order {OrderId}", orderId);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to send confirmation email for order {OrderId}", orderId);
+                _logger.LogError(ex, "Failed to send confirmation email for order {OrderId}, try {Attempt}", orderId, attemptsSeen + 1);
+                return false;
             }
+            if (!accepted)
+            {
+                _logger.LogWarning("Confirmation email for order {OrderId} was not accepted on try {Attempt}", orderId, attemptsSeen + 1);
+                return false;
+            }
+
+            // Brevo has the email, so a stopping host must not lose the record of it.
+            await WorkRetry.SetAsync<Order, DateTime?>(db, o => o.Id == orderId, o => o.ConfirmationSentAt, DateTime.UtcNow, CancellationToken.None);
+            _logger.LogInformation("Order confirmation email sent for order {OrderId}", orderId);
+            return true;
         }
 
         // The confirmation goes out even when the form fails to render, so the buyer always hears about the order.
