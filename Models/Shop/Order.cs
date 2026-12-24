@@ -58,6 +58,15 @@ namespace garge_api.Models.Shop
 
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 
+        /// <summary>When Brevo accepted the order confirmation. Null until it does, and the background work sends it.</summary>
+        public DateTime? ConfirmationSentAt { get; set; }
+
+        /// <summary>How many tries the order confirmation has had. Each try is claimed by raising it.</summary>
+        public int ConfirmationAttempts { get; set; }
+
+        /// <summary>When the last try of the order confirmation started.</summary>
+        public DateTime? ConfirmationAttemptedAt { get; set; }
+
         public List<OrderItem> OrderItems { get; set; } = [];
 
         public Invoice? Invoice { get; set; }

@@ -390,7 +390,6 @@ public class SubscriptionsControllerTests : ControllerTestBase
         Assert.Equal(SubscriptionStatus.Stopped, updated.Status);
         Assert.NotNull(updated.AgreementStopRequestedAt);
         Assert.Null(updated.StartDate);
-        subEmail.Verify(e => e.SendActivatedAsync(It.IsAny<int>()), Times.Never);
     }
 
     private static async Task<Mock<ISecurityNotifier>> AdminNotifierAsync(ApplicationDbContext db)
@@ -1204,7 +1203,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
         SetupValidWebhookRequest(ctrl, JsonSerializer.Serialize(payload));
 
         Assert.Equal(200, await ctrl.Webhook());
-        invoice.Verify(i => i.GenerateForSubscriptionChargeAsync(sub.Id, "chg_amount", 112125, It.IsAny<DateTime>()), Times.Once);
+        Assert.Equal(112125, (await db.Invoices.AsNoTracking().SingleAsync(i => i.SubscriptionId == sub.Id && i.VippsChargeId == "chg_amount", TestContext.Current.CancellationToken)).AmountInOre);
     }
 
     [Fact]
@@ -1228,7 +1227,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
         await ctrl.Webhook();
 
         // 299.00 NOK three times is 897.00 NOK.
-        invoice.Verify(i => i.GenerateForSubscriptionChargeAsync(sub.Id, "chg_fallback", 89700, It.IsAny<DateTime>()), Times.Once);
+        Assert.Equal(89700, (await db.Invoices.AsNoTracking().SingleAsync(i => i.SubscriptionId == sub.Id && i.VippsChargeId == "chg_fallback", TestContext.Current.CancellationToken)).AmountInOre);
     }
 
     [Theory]
@@ -1286,7 +1285,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
 
         await ctrl.Webhook();
 
-        invoice.Verify(i => i.GenerateForSubscriptionChargeAsync(sub.Id, "chg_captured", 37375, It.IsAny<DateTime>()), Times.Once);
+        Assert.Equal(37375, (await db.Invoices.AsNoTracking().SingleAsync(i => i.SubscriptionId == sub.Id && i.VippsChargeId == "chg_captured", TestContext.Current.CancellationToken)).AmountInOre);
     }
 
     [Fact]
@@ -1308,8 +1307,8 @@ public class SubscriptionsControllerTests : ControllerTestBase
             await ctrl.Webhook();
         }
 
-        invoice.Verify(i => i.GenerateForSubscriptionChargeAsync(sub.Id, "chg_a", 37375, It.IsAny<DateTime>()), Times.Once);
-        invoice.Verify(i => i.GenerateForSubscriptionChargeAsync(sub.Id, "chg_b", 37375, It.IsAny<DateTime>()), Times.Once);
+        Assert.Equal(37375, (await db.Invoices.AsNoTracking().SingleAsync(i => i.SubscriptionId == sub.Id && i.VippsChargeId == "chg_a", TestContext.Current.CancellationToken)).AmountInOre);
+        Assert.Equal(37375, (await db.Invoices.AsNoTracking().SingleAsync(i => i.SubscriptionId == sub.Id && i.VippsChargeId == "chg_b", TestContext.Current.CancellationToken)).AmountInOre);
     }
 
     private static AppSettings BothEnvironmentsSettings() => new()
@@ -1535,8 +1534,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
         Assert.Equal(1, saved.FailedChargeAttempts);
         Assert.Equal(SubscriptionStatus.Active, saved.Status);
         Assert.Equal(due, saved.NextChargeDate);
-        email.Verify(e => e.SendChargeFailedAsync(sub.Id), Times.Once);
-        email.Verify(e => e.SendStoppedForNonPaymentAsync(It.IsAny<int>()), Times.Never);
+        Assert.Equal(SubscriptionChargeNotice.ChargeFailed, saved.ChargeNotice);
         vipps.Verify(v => v.CancelAgreementAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
     }
 
@@ -1555,8 +1553,8 @@ public class SubscriptionsControllerTests : ControllerTestBase
         var key = SubscriptionCharges.Key(sub.Id, due, attemptInKey);
         Assert.Equal(200, await SendChargeEventAsync(db, ChargeEvent("agr_charge", VippsEvents.ChargeFailed, key, Utc(2026, 3, 10), "evt-stale"), subEmail: email.Object));
 
-        Assert.Equal(1, (await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).FailedChargeAttempts);
-        email.Verify(e => e.SendChargeFailedAsync(It.IsAny<int>()), Times.Never);
+        var saved = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal((1, SubscriptionChargeNotice.None), (saved.FailedChargeAttempts, saved.ChargeNotice));
     }
 
     [Fact]
@@ -1650,8 +1648,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
         var saved = await db.Subscriptions.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
         Assert.Equal(SubscriptionStatus.Stopped, saved.Status);
         Assert.Equal(SubscriptionCharges.MaxAttempts, saved.FailedChargeAttempts);
-        email.Verify(e => e.SendStoppedForNonPaymentAsync(sub.Id), Times.Once);
-        email.Verify(e => e.SendChargeFailedAsync(It.IsAny<int>()), Times.Never);
+        Assert.Equal(SubscriptionChargeNotice.StoppedForNonPayment, saved.ChargeNotice);
     }
 
     [Fact]
@@ -1672,7 +1669,8 @@ public class SubscriptionsControllerTests : ControllerTestBase
         Assert.Equal(SubscriptionStatus.Active, saved.Status);
         Assert.Equal(SubscriptionCharges.MaxAttempts, saved.FailedChargeAttempts);
         Assert.Equal(1, await db.ProcessedWebhookEvents.CountAsync(TestContext.Current.CancellationToken));
-        email.Verify(e => e.SendStoppedForNonPaymentAsync(It.IsAny<int>()), Times.Never);
+        // The scheduler stops it and sends the stop email, so this failure owes the usual one.
+        Assert.Equal(SubscriptionChargeNotice.ChargeFailed, saved.ChargeNotice);
     }
 
     [Fact]
@@ -1860,7 +1858,7 @@ public class SubscriptionsControllerTests : ControllerTestBase
 
         await ctrl.Webhook();
 
-        invoice.Verify(i => i.GenerateForSubscriptionChargeAsync(sub.Id, "chg_fallback", expected, It.IsAny<DateTime>()), Times.Once);
+        Assert.Equal(expected, (await db.Invoices.AsNoTracking().SingleAsync(i => i.SubscriptionId == sub.Id && i.VippsChargeId == "chg_fallback", TestContext.Current.CancellationToken)).AmountInOre);
     }
 
     [Fact]
@@ -1998,7 +1996,6 @@ public class SubscriptionsControllerTests : ControllerTestBase
         Assert.Equal(SubscriptionStatus.Stopped, updated.Status);
         Assert.NotNull(updated.AgreementStopRequestedAt);
         Assert.Null(updated.StartDate);
-        subEmail.Verify(e => e.SendActivatedAsync(It.IsAny<int>()), Times.Never);
         notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps event for a stopped subscription",
             It.Is<string>(m => m.Contains("whose account is deleted") && m.Contains("initial charge")), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
     }

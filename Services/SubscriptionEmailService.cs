@@ -54,6 +54,41 @@ namespace garge_api.Services
                         : $"Hi {sub.User?.FirstName}, we could not charge your subscription, even after retrying over several days, so the Vipps agreement has been stopped.",
                     footerNote: "You can subscribe again under Billing at any time."));
 
+        public async Task<bool> TrySendActivatedAsync(int subscriptionId, int attemptsSeen, CancellationToken ct = default)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            if (!await WorkRetry.ClaimAsync<Subscription>(db,
+                    s => s.Id == subscriptionId && s.Status == SubscriptionStatus.Active && s.ActivationEmailedAt == null
+                        && s.ActivationEmailAttempts == attemptsSeen && !db.Users.Any(u => u.Id == s.UserId && u.IsDeleted),
+                    s => s.ActivationEmailAttempts, s => s.ActivationEmailAttemptedAt, attemptsSeen, ct))
+                return false;
+            if (!await SendActivatedAsync(subscriptionId)) return false;
+            await WorkRetry.SetAsync<Subscription, DateTime?>(db, s => s.Id == subscriptionId, s => s.ActivationEmailedAt, DateTime.UtcNow, CancellationToken.None);
+            return true;
+        }
+
+        public async Task<bool> TrySendChargeNoticeAsync(int subscriptionId, SubscriptionChargeNotice notice, int attemptsSeen, CancellationToken ct = default)
+        {
+            if (notice == SubscriptionChargeNotice.None) return false;
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            if (!await WorkRetry.ClaimAsync<Subscription>(db,
+                    s => s.Id == subscriptionId && s.ChargeNotice == notice && s.ChargeNoticeAttempts == attemptsSeen
+                        && !db.Users.Any(u => u.Id == s.UserId && u.IsDeleted),
+                    s => s.ChargeNoticeAttempts, s => s.ChargeNoticeAttemptedAt, attemptsSeen, ct))
+                return false;
+            var sent = notice == SubscriptionChargeNotice.StoppedForNonPayment
+                ? await SendStoppedForNonPaymentAsync(subscriptionId)
+                : await SendChargeFailedAsync(subscriptionId);
+            if (!sent) return false;
+            // A failure counted while this email was sent starts the notice over, so that one is kept for its own email.
+            await WorkRetry.SetAsync<Subscription, SubscriptionChargeNotice>(db,
+                s => s.Id == subscriptionId && s.ChargeNotice == notice && s.ChargeNoticeAttempts == attemptsSeen + 1,
+                s => s.ChargeNotice, SubscriptionChargeNotice.None, CancellationToken.None);
+            return true;
+        }
+
         public Task<bool> SendPriceChangeNoticeAsync(int subscriptionId, int oldUnitPriceInOre, int newUnitPriceInOre, DateTime effectiveFrom) =>
             SendAsync(subscriptionId, kind: "price-change",
                 subjectFormat: "Price change for your subscription: {0}",

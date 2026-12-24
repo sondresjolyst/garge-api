@@ -8,8 +8,7 @@ namespace garge_api.Services
     public class ShopWebhookHandler(
         ApplicationDbContext db,
         IVippsService vipps,
-        IInvoiceService invoice,
-        IOrderEmailService orderEmail,
+        ShopWorkSignal work,
         IWebPushService push,
         ILogger<ShopWebhookHandler> logger) : IVippsPaymentWebhookHandler
     {
@@ -137,63 +136,35 @@ namespace garge_api.Services
             return VippsWebhookOutcome.Applied(_ => AfterCommitAsync(order, prevStatus, payload.Name));
         }
 
-        private async Task AfterCommitAsync(Order order, OrderStatus prevStatus, string name)
+        // The confirmation, the invoice and the credit notes are made by the background work, so the webhook answers at
+        // once. It finds them from the order's state, also after a crash between the commit and this nudge.
+        private Task AfterCommitAsync(Order order, OrderStatus prevStatus, string name)
         {
-            if (name == "REFUNDED")
-                await TryCreditRefundsAsync(order.Id);
+            work.Nudge();
 
             if (prevStatus != OrderStatus.Paid && order.Status == OrderStatus.Paid)
             {
-                await TryGenerateInvoiceAsync(order.Id, "webhook capture");
-
                 _ = SafePushAsync(order.UserId, "Payment captured",
                     $"Order #{order.Id} is paid. Invoice on its way to your email.");
             }
-            else if (name == "CAPTURED" && order.Status == OrderStatus.Paid)
-            {
-                // The order is already Paid, by an admin capture or an earlier capture event. The service is
-                // idempotent: it short-circuits when a complete invoice already exists and otherwise
-                // renders one. Empty placeholder rows left by a prior failed render are cleaned up
-                // inside the service.
-                logger.LogInformation("Webhook recovery check for order {OrderId}", order.Id);
-                await TryGenerateInvoiceAsync(order.Id, "webhook recovery");
-            }
             else if (prevStatus != OrderStatus.Reserved && order.Status == OrderStatus.Reserved)
             {
-                try { await orderEmail.SendOrderConfirmedAsync(order.Id); }
-                catch (Exception ex) { logger.LogError(ex, "Order confirmation email failed for order {OrderId}", order.Id); }
-
                 _ = SafePushAsync(order.UserId, "Order confirmed",
                     $"Order #{order.Id} confirmed. We'll get it ready to ship.");
             }
 
             logger.LogInformation("Shop webhook: order {OrderId} -> {Status}", order.Id, name);
+            return Task.CompletedTask;
         }
 
         /// <summary>The payment's capture, refund and cancel totals, read in the environment the order was created in.</summary>
         private Task<VippsPayment> PaymentTotalsAsync(Order order)
             => vipps.GetPaymentAsync(order.VippsOrderId ?? string.Empty, order.IsTest);
 
-        // A refund is never undone by a credit note that fails. The retry job makes it later.
-        private async Task TryCreditRefundsAsync(int orderId)
-        {
-            try { await invoice.CreditOrderRefundsAsync(orderId); }
-            catch (Exception ex) { logger.LogError(ex, "The credit note for the refund of order {OrderId} is made later", orderId); }
-        }
-
         private async Task SafePushAsync(string userId, string title, string body)
         {
             try { await push.SendAsync(userId, title, body); }
             catch (Exception ex) { logger.LogWarning(ex, "Push send failed for user {UserId}", userId); }
-        }
-
-        private async Task TryGenerateInvoiceAsync(int orderId, string context)
-        {
-            try { await invoice.GenerateAndStoreAsync(orderId); }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "Invoice generation failed ({Context}) for order {OrderId}", context, orderId);
-            }
         }
 
         private async Task TryPopulateShippingFromVippsAsync(Order order)

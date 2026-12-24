@@ -87,6 +87,8 @@ namespace garge_api.Services
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
             var existing = await db.Invoices.FirstOrDefaultAsync(i => i.VippsChargeId == vippsChargeId);
+            // The webhook records the charge's invoice without its PDF, so its first render counts it as a new sale.
+            var recordedByWebhook = existing is { PdfAttemptedAt: null, PdfData.Length: 0 };
             if (existing != null && !NeedsPdf(existing))
             {
                 _logger.LogInformation("Invoice {InvoiceId} already exists for charge {ChargeId}, skipped",
@@ -135,19 +137,13 @@ namespace garge_api.Services
             var invoice = existing;
             if (invoice == null)
             {
-                invoice = new Invoice
-                {
-                    SubscriptionId = subscription.Id,
-                    VippsChargeId = vippsChargeId,
-                    AmountInOre = amountInOre,
-                    IssuedAt = occurredAt,
-                    PdfData = [],
-                    // The capture is the sale, so its date decides the rate however late the webhook is handled.
-                    VatPercentage = Pricing.VatPercentFor(settings, occurredAt)
-                };
-                InvoiceBuyer.Live(subscription).KeepOn(invoice);
+                invoice = NewChargeInvoice(subscription, vippsChargeId, amountInOre, occurredAt, settings);
                 db.Invoices.Add(invoice);
                 await db.SaveChangesAsync();
+                await CheckVatThresholdAsync(scope);
+            }
+            else if (recordedByWebhook)
+            {
                 await CheckVatThresholdAsync(scope);
             }
 
@@ -162,16 +158,55 @@ namespace garge_api.Services
             return invoice.Id;
         }
 
+        /// <summary>
+        /// The invoice of a captured subscription charge, without its PDF. The subscription is loaded with its user. The
+        /// caller adds and saves it.
+        /// </summary>
+        internal static Invoice NewChargeInvoice(Subscription subscription, string vippsChargeId, int amountInOre, DateTime occurredAt, AppSettings settings)
+        {
+            var invoice = new Invoice
+            {
+                SubscriptionId = subscription.Id,
+                VippsChargeId = vippsChargeId,
+                AmountInOre = amountInOre,
+                IssuedAt = occurredAt,
+                PdfData = [],
+                // The capture is the sale, so its date decides the rate however late the webhook is handled.
+                VatPercentage = Pricing.VatPercentFor(settings, occurredAt)
+            };
+            InvoiceBuyer.Live(subscription).KeepOn(invoice);
+            return invoice;
+        }
+
         // Where a sales document is emailed. A deleted account has no address, so its documents are stored and not sent.
         private static string? Recipient(User? user) => user is { IsDeleted: false } ? user.Email : null;
 
         /// <summary>How long the retry job keeps sending an invoice email that Brevo did not accept.</summary>
         internal static readonly TimeSpan EmailRetryFor = TimeSpan.FromDays(7);
 
+        // Claims the next try of a document's email, so two instances never send it twice. On an invoice that replaces
+        // another it claims the VAT correction email.
+        private static Task<bool> ClaimEmailAsync(ApplicationDbContext db, Invoice invoice, CancellationToken ct)
+        {
+            var id = invoice.Id;
+            var seen = invoice.EmailAttempts;
+            return WorkRetry.ClaimAsync<Invoice>(db, i => i.Id == id && i.EmailedAt == null && i.EmailAttempts == seen,
+                i => i.EmailAttempts, i => i.EmailAttemptedAt, seen, ct);
+        }
+
+        // The documents whose email is due, of the candidates read with their tries.
+        private static List<int> EmailDue(IEnumerable<(int Id, int Attempts, DateTime? AttemptedAt)> candidates, DateTime now) =>
+            candidates.Where(c => WorkRetry.Due(c.Attempts, c.AttemptedAt, now)).Select(c => c.Id).ToList();
+
         // Emails an invoice with its PDF, and records it once Brevo accepts it. A failed email never fails the invoice.
         private async Task EmailInvoiceAsync(ApplicationDbContext db, Invoice invoice, string? buyerEmail, AppSettings settings, string html)
         {
             if (string.IsNullOrEmpty(buyerEmail)) return;
+            if (!await ClaimEmailAsync(db, invoice, CancellationToken.None))
+            {
+                _logger.LogInformation("Invoice {InvoiceId} email is sent or being sent elsewhere, skipped", invoice.Id);
+                return;
+            }
             try
             {
                 var attachment = new EmailAttachment
@@ -283,7 +318,8 @@ namespace garge_api.Services
             using (var scope = _scopeFactory.CreateScope())
             {
                 var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-                var cutoff = DateTime.UtcNow - PdfRetryAfter;
+                var now = DateTime.UtcNow;
+                var cutoff = now - PdfRetryAfter;
                 pending = (await db.Invoices.AsNoTracking()
                         .Where(i => i.PdfData.Length == 0 && i.CreditsInvoiceId == null && i.ReplacesInvoiceId == null
                                     && (i.PdfAttemptedAt == null || i.PdfAttemptedAt <= cutoff))
@@ -292,24 +328,26 @@ namespace garge_api.Services
                     .Select(i => (i.Id, i.OrderId, i.SubscriptionId, i.VippsChargeId, i.AmountInOre, i.IssuedAt))
                     .ToList();
                 // VAT corrections whose PDFs or email did not go through.
-                corrections = await db.Invoices.AsNoTracking()
+                // The tries of a correction email are counted on its new invoice.
+                corrections = EmailDue((await db.Invoices.AsNoTracking()
                     .Where(i => i.VatCorrectedAt != null && i.VatCorrectionEmailedAt == null && i.VatCorrectedAt <= cutoff)
-                    .Select(i => i.Id)
-                    .ToListAsync(ct);
+                    .Join(db.Invoices.AsNoTracking(), o => (int?)o.Id, r => r.ReplacesInvoiceId,
+                        (o, r) => new { o.Id, r.EmailAttempts, r.EmailAttemptedAt })
+                    .ToListAsync(ct)).Select(i => (i.Id, i.EmailAttempts, i.EmailAttemptedAt)), now);
                 // Refund credit notes whose PDF or email did not go through.
                 var since = DateTime.UtcNow - EmailRetryFor;
-                refundNotes = await db.Invoices.AsNoTracking()
+                refundNotes = EmailDue((await db.Invoices.AsNoTracking()
                     .Where(i => i.ForRefund && (i.PdfData.Length == 0 || i.EmailedAt == null) && i.IssuedAt >= since && i.IssuedAt <= cutoff)
-                    .Select(i => i.Id)
-                    .ToListAsync(ct);
+                    .Select(i => new { i.Id, i.EmailAttempts, i.EmailAttemptedAt })
+                    .ToListAsync(ct)).Select(i => (i.Id, i.EmailAttempts, i.EmailAttemptedAt)), now);
                 // Sales with refunds that have no credit note yet, such as when making it failed.
                 uncredited = await UncreditedRefundsAsync(db, ct);
                 // Invoices with a PDF whose email Brevo did not accept.
-                unsent = await db.Invoices.AsNoTracking()
+                unsent = EmailDue((await db.Invoices.AsNoTracking()
                     .Where(i => i.PdfData.Length > 0 && i.EmailedAt == null && i.CreditsInvoiceId == null && i.ReplacesInvoiceId == null
                                 && i.IssuedAt >= since && i.IssuedAt <= cutoff)
-                    .Select(i => i.Id)
-                    .ToListAsync(ct);
+                    .Select(i => new { i.Id, i.EmailAttempts, i.EmailAttemptedAt })
+                    .ToListAsync(ct)).Select(i => (i.Id, i.EmailAttempts, i.EmailAttemptedAt)), now);
             }
 
             var made = 0;
@@ -469,6 +507,11 @@ namespace garge_api.Services
             {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                await using var tx = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+                // The gate covers this instance only. Raw SQL, since EF has no row lock: locking the sale makes another
+                // instance crediting it wait until this credit note is saved, and then see it.
+                if (tx != null)
+                    await db.Database.ExecuteSqlAsync($"SELECT 1 FROM \"Invoices\" WHERE \"Id\" = {saleInvoiceId} FOR UPDATE", ct);
                 var original = await db.Invoices.Include(i => i.Order)
                     .FirstAsync(i => i.Id == saleInvoiceId && i.Kind == InvoiceKind.Invoice && i.ReplacesInvoiceId == null, ct);
                 var refunded = original.Order?.RefundedInOre ?? original.RefundedInOre;
@@ -488,6 +531,7 @@ namespace garge_api.Services
                 InvoiceBuyer.Copy(original, note);
                 db.Invoices.Add(note);
                 await db.SaveChangesAsync(ct);
+                if (tx != null) await tx.CommitAsync(ct);
                 noteId = note.Id;
                 _logger.LogInformation("Credit note {CreditNoteId} credits {Amount} øre refunded on invoice {InvoiceId}", note.Id, toCredit, current.Id);
             }
@@ -555,6 +599,7 @@ namespace garge_api.Services
             var buyerEmail = Recipient(original.Order?.User ?? original.Subscription?.User);
             if (!string.IsNullOrEmpty(buyerEmail))
             {
+                if (!await ClaimEmailAsync(db, note, ct)) return;
                 var accepted = await _emailService.SendEmailAsync(
                     buyerEmail,
                     $"{settings.CompanyName}: credit note #{note.Id:D4} for your refund",
@@ -564,7 +609,7 @@ namespace garge_api.Services
                     throw new InvalidOperationException($"The email for refund credit note {noteId} was not accepted.");
             }
             note.EmailedAt = DateTime.UtcNow;
-            await db.SaveChangesAsync(ct);
+            await db.SaveChangesAsync(CancellationToken.None);
         }
 
         // Corrections are made one run at a time, so no sale is corrected twice.
@@ -601,6 +646,7 @@ namespace garge_api.Services
             var buyerEmail = Recipient(original.Order?.User ?? original.Subscription?.User);
             if (!string.IsNullOrEmpty(buyerEmail))
             {
+                if (!await ClaimEmailAsync(db, replacement, ct)) return;
                 var accepted = await _emailService.SendEmailAsync(
                     buyerEmail,
                     $"{settings.CompanyName}: invoice #{replacement.Id:D4} with VAT replaces invoice #{original.Id:D4}, nothing more to pay",
@@ -613,7 +659,8 @@ namespace garge_api.Services
                     throw new InvalidOperationException($"The VAT correction email for invoice {originalId} was not accepted.");
             }
             original.VatCorrectionEmailedAt = DateTime.UtcNow;
-            await db.SaveChangesAsync(ct);
+            replacement.EmailedAt = original.VatCorrectionEmailedAt;
+            await db.SaveChangesAsync(CancellationToken.None);
         }
 
         // The buyer kept on the original sale, which its credit notes and new invoice are made out to as well.

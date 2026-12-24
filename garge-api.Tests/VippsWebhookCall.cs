@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Moq;
 using System.Security.Cryptography;
@@ -52,6 +53,7 @@ public sealed class VippsWebhookCall(ApplicationDbContext db, string slot, AppSe
         builder.Services.AddGargeVippsWebhooks();
         builder.Services.AddSingleton(Mock.Of<IAppSettingsCache>());
         services(builder.Services);
+        builder.Services.TryAddSingleton<ShopWorkSignal>();
 
         await using var app = builder.Build();
         app.MapGargeVippsWebhooks();

@@ -76,7 +76,7 @@ public class OrderEmailServiceTests
         var (svc, db, email) = Create();
         var order = await SeedOrderAsync(db);
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         email.Verify(e => e.SendEmailAsync(
             "buyer@example.com",
@@ -91,7 +91,7 @@ public class OrderEmailServiceTests
         var (svc, db, email) = Create();
         var order = await SeedOrderAsync(db, shippingAddress: "Mårvegen 21a, 4347 Lye");
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         email.Verify(e => e.SendEmailAsync(
             It.IsAny<string>(), It.IsAny<string>(),
@@ -105,7 +105,7 @@ public class OrderEmailServiceTests
         var (svc, db, email) = Create();
         var order = await SeedOrderAsync(db, shippingAddress: null);
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         email.Verify(e => e.SendEmailAsync(
             It.IsAny<string>(), It.IsAny<string>(),
@@ -119,7 +119,7 @@ public class OrderEmailServiceTests
         var (svc, db, email) = Create();
         var order = await SeedOrderAsync(db, email: null);
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         email.Verify(e => e.SendEmailAsync(
             It.IsAny<string>(), It.IsAny<string>(),
@@ -133,7 +133,7 @@ public class OrderEmailServiceTests
         await db.AppSettings.AddAsync(new AppSettings { Id = 1 }, TestContext.Current.CancellationToken);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        await svc.SendOrderConfirmedAsync(orderId: 99999, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(orderId: 99999, 0, TestContext.Current.CancellationToken);
 
         email.Verify(e => e.SendEmailAsync(
             It.IsAny<string>(), It.IsAny<string>(),
@@ -150,7 +150,7 @@ public class OrderEmailServiceTests
                 It.IsAny<IReadOnlyList<EmailAttachment>?>()))
             .ThrowsAsync(new Exception("brevo down"));
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -165,7 +165,7 @@ public class OrderEmailServiceTests
             .Callback<string, string, string, IReadOnlyList<EmailAttachment>?>((_, _, h, a) => { html = h; sent = a; })
             .ReturnsAsync(true);
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         var attachment = Assert.Single(sent!);
         Assert.Equal("withdrawal-form.pdf", attachment.FileName);
@@ -185,7 +185,7 @@ public class OrderEmailServiceTests
         var (svc, db, _) = Create(pdf);
         var order = await SeedOrderAsync(db);
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         Assert.NotNull(rendered);
         Assert.Contains("Model withdrawal form", rendered);
@@ -202,7 +202,7 @@ public class OrderEmailServiceTests
         var (svc, db, email) = Create(pdf);
         var order = await SeedOrderAsync(db);
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         email.Verify(e => e.SendEmailAsync(
             "buyer@example.com",
@@ -299,7 +299,7 @@ public class OrderEmailServiceTests
         }, TestContext.Current.CancellationToken);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         email.Verify(e => e.SendEmailAsync(
             It.IsAny<string>(), It.IsAny<string>(),
@@ -322,7 +322,7 @@ public class OrderEmailServiceTests
         var (svc, db, email) = Create(pdf);
         var order = await SeedOrderAsync(db);
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => svc.SendOrderConfirmedAsync(order.Id, cts.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => svc.TrySendOrderConfirmedAsync(order.Id, 0, cts.Token));
 
         email.Verify(e => e.SendEmailAsync(
             It.IsAny<string>(), It.IsAny<string>(),
@@ -338,7 +338,7 @@ public class OrderEmailServiceTests
         order.CreatedAt = new DateTime(2026, 12, 31, 23, 30, 0, DateTimeKind.Utc);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        await svc.SendOrderConfirmedAsync(order.Id, TestContext.Current.CancellationToken);
+        await svc.TrySendOrderConfirmedAsync(order.Id, 0, TestContext.Current.CancellationToken);
 
         email.Verify(e => e.SendEmailAsync(
             It.IsAny<string>(), It.IsAny<string>(),
