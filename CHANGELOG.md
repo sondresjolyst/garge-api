@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.27.0](https://github.com/sondresjolyst/garge-api/compare/v2.26.1...v2.27.0) (2026-12-24)
+
+
+### Features
+
+* **shop:** send order, invoice and subscription emails from a background worker ([#631](https://github.com/sondresjolyst/garge-api/issues/631)) ([9cdee64](https://github.com/sondresjolyst/garge-api/commit/9cdee64b9908ac1634b05f4e60c962d2083e6807)), closes [#525](https://github.com/sondresjolyst/garge-api/issues/525)
+
 ## [2.26.1](https://github.com/sondresjolyst/garge-api/compare/v2.26.0...v2.26.1) (2026-12-24)
 
 
