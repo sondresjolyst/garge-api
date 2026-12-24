@@ -44,6 +44,15 @@ namespace garge_api.Services
                         .GetRequiredService<AppKitDailyStats<ApplicationDbContext, DailyStatSnapshot>>()
                         .FreezeMissingDaysAsync(db, stoppingToken);
 
+                    // An order or subscription of a deleted account loses its buyer and address once no sale can come.
+                    var cleared = await DeletedAccountErasure.SweepAsync(db, DateTime.UtcNow, stoppingToken);
+                    if (cleared > 0)
+                        _logger.LogInformation("Cleared the personal data of {Count} order(s) and subscription(s) of deleted users", cleared);
+
+                    var orphans = await PurgeOrphanedDocumentsAsync(db, DateTime.UtcNow, stoppingToken);
+                    if (orphans > 0)
+                        _logger.LogInformation("Deleted {Count} credit note(s) and invoice(s) left by earlier purges", orphans);
+
                     var purged = await PurgeAsync(db, stoppingToken);
                     if (purged > 0)
                         _logger.LogInformation("Purged {Count} soft-deleted user(s) past their retention window", purged);
@@ -88,15 +97,11 @@ namespace garge_api.Services
                 var orderIds = await db.Orders.Where(o => o.UserId == userId).Select(o => o.Id).ToListAsync(ct);
                 var subIds = await db.Subscriptions.Where(s => s.UserId == userId).Select(s => s.Id).ToListAsync(ct);
 
-                var invoiceDates = await db.Invoices
-                    .Where(i => (i.OrderId != null && orderIds.Contains(i.OrderId.Value))
-                             || (i.SubscriptionId != null && subIds.Contains(i.SubscriptionId.Value)))
-                    .Select(i => i.IssuedAt)
-                    .ToListAsync(ct);
+                var documents = await DocumentsAsync(db, orderIds, subIds, ct);
 
-                if (!IsRetentionExpired(invoiceDates, now)) continue;
+                if (!IsRetentionExpired(documents.Select(d => d.IssuedAt).ToList(), now)) continue;
 
-                await PurgeUserAsync(db, userId, orderIds, subIds, ct);
+                await PurgeUserAsync(db, userId, documents.Select(d => d.Id).ToList(), orderIds, ct);
                 purged++;
             }
 
@@ -111,20 +116,82 @@ namespace garge_api.Services
         internal static bool IsRetentionExpired(IReadOnlyCollection<DateTime> invoiceDates, DateTime now)
         {
             if (invoiceDates.Count == 0) return true;
-            var lastYear = invoiceDates.Max().Year;
+            // The year a document belongs to is the Norwegian date it shows, not the UTC one.
+            var lastYear = LocalTime.Date(invoiceDates.Max()).Year;
             // Retained through 31 Dec of (lastYear + 5); deletable from 1 Jan of (lastYear + 6).
-            return now >= new DateTime(lastYear + 6, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            return LocalTime.Date(now).Year >= lastYear + 6;
+        }
+
+        /// <summary>
+        /// The sales documents of these orders and subscriptions: their invoices, then every credit note and new invoice
+        /// made for one of them, which carry no order or subscription of their own. A new invoice can be credited or
+        /// replaced in turn, so the chain is followed until nothing new turns up.
+        /// </summary>
+        private static async Task<List<(int Id, DateTime IssuedAt)>> DocumentsAsync(
+            ApplicationDbContext db, List<int> orderIds, List<int> subIds, CancellationToken ct)
+        {
+            var documents = (await db.Invoices
+                    .Where(i => (i.OrderId != null && orderIds.Contains(i.OrderId.Value))
+                             || (i.SubscriptionId != null && subIds.Contains(i.SubscriptionId.Value)))
+                    .Select(i => new { i.Id, i.IssuedAt })
+                    .ToListAsync(ct))
+                .Select(i => (i.Id, i.IssuedAt))
+                .ToList();
+            var next = documents.Select(d => d.Id).ToList();
+            while (next.Count > 0)
+            {
+                var found = (await db.Invoices
+                        .Where(i => (i.CreditsInvoiceId != null && next.Contains(i.CreditsInvoiceId.Value))
+                                 || (i.ReplacesInvoiceId != null && next.Contains(i.ReplacesInvoiceId.Value)))
+                        .Select(i => new { i.Id, i.IssuedAt })
+                        .ToListAsync(ct))
+                    .Select(i => (i.Id, i.IssuedAt))
+                    .Where(d => documents.All(known => known.Id != d.Id))
+                    .ToList();
+                documents.AddRange(found);
+                next = found.Select(d => d.Id).ToList();
+            }
+            return documents;
+        }
+
+        /// <summary>
+        /// Deletes the credit notes and new invoices whose sale was purged before purges took them along, once their own
+        /// retention window has passed. Returns how many were deleted.
+        /// </summary>
+        public static async Task<int> PurgeOrphanedDocumentsAsync(ApplicationDbContext db, DateTime now, CancellationToken ct = default)
+        {
+            var linked = await db.Invoices
+                .Where(i => i.CreditsInvoiceId != null || i.ReplacesInvoiceId != null)
+                .Select(i => new { i.Id, Of = i.CreditsInvoiceId ?? i.ReplacesInvoiceId!.Value, i.IssuedAt })
+                .ToListAsync(ct);
+            if (linked.Count == 0) return 0;
+            var ofIds = linked.Select(l => l.Of).Distinct().ToList();
+            var existing = (await db.Invoices.Where(i => ofIds.Contains(i.Id)).Select(i => i.Id).ToListAsync(ct)).ToHashSet();
+
+            // An orphan is a document whose sale is gone, or one made for an orphan.
+            var orphans = linked.Where(l => !existing.Contains(l.Of)).Select(l => l.Id).ToHashSet();
+            for (var grown = true; grown;)
+            {
+                var more = linked.Where(l => orphans.Contains(l.Of) && !orphans.Contains(l.Id)).Select(l => l.Id).ToList();
+                orphans.UnionWith(more);
+                grown = more.Count > 0;
+            }
+            var expired = linked.Where(l => orphans.Contains(l.Id) && IsRetentionExpired([l.IssuedAt], now)).Select(l => l.Id).ToList();
+            if (expired.Count == 0) return 0;
+
+            db.Invoices.RemoveRange(await db.Invoices.Where(i => expired.Contains(i.Id)).ToListAsync(ct));
+            await db.SaveChangesAsync(ct);
+            return expired.Count;
         }
 
         private static async Task PurgeUserAsync(
-            ApplicationDbContext db, string userId, List<int> orderIds, List<int> subIds, CancellationToken ct)
+            ApplicationDbContext db, string userId, List<int> documentIds, List<int> orderIds, CancellationToken ct)
         {
             var user = await db.Users.FindAsync([userId], ct);
             if (user == null) return;
 
-            db.Invoices.RemoveRange(db.Invoices.Where(i =>
-                (i.OrderId != null && orderIds.Contains(i.OrderId.Value)) ||
-                (i.SubscriptionId != null && subIds.Contains(i.SubscriptionId.Value))));
+            // The documents point at each other by id only, with no foreign key, so they go in any order.
+            db.Invoices.RemoveRange(db.Invoices.Where(i => documentIds.Contains(i.Id)));
             db.OrderItems.RemoveRange(db.OrderItems.Where(oi => orderIds.Contains(oi.OrderId)));
             db.Orders.RemoveRange(db.Orders.Where(o => o.UserId == userId));
             db.Subscriptions.RemoveRange(db.Subscriptions.Where(s => s.UserId == userId));

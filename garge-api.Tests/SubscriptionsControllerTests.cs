@@ -1900,6 +1900,50 @@ public class SubscriptionsControllerTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task Initiate_ForADeletedAccount_IsRefusedBeforeAnAgreementIsMade()
+    {
+        using var db = CreateDbContext();
+        await db.Products.AddAsync(MakePrimaryProduct(), TestContext.Current.CancellationToken);
+        db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L", IsDeleted = true });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = MockVipps();
+
+        var result = await CreateController(db, vipps: vipps).InitiateSubscription(
+            new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+
+        var denied = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(403, denied.StatusCode);
+        Assert.Contains("accountDeleted", JsonSerializer.Serialize(denied.Value));
+        Assert.Empty(db.Subscriptions);
+        vipps.Verify(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Initiate_WhenTheAccountIsDeletedAsTheSubscriptionIsSaved_IsRefused_OnPostgres() =>
+        await DeleteDuringSaveInterceptor<Subscription>.RunAsync("user-1",
+            async seed =>
+            {
+                seed.Products.Add(MakePrimaryProduct());
+                seed.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L" });
+                await seed.SaveChangesAsync(TestContext.Current.CancellationToken);
+            },
+            async (db, check) =>
+            {
+                var vipps = MockVipps();
+
+                var result = await CreateController(db, vipps: vipps).InitiateSubscription(
+                    new InitiateSubscriptionDto { ProductId = 1, PhoneNumber = "4791234567", ConsentToWaiveWithdrawal = true });
+
+                var denied = Assert.IsType<ObjectResult>(result);
+                Assert.Equal(403, denied.StatusCode);
+                Assert.Contains("accountDeleted", JsonSerializer.Serialize(denied.Value));
+                Assert.Empty(check.Subscriptions);
+                vipps.Verify(v => v.CreateAgreementAsync(It.IsAny<Product>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                    It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>()), Times.Never);
+            }, TestContext.Current.CancellationToken);
+
+    [Fact]
     public async Task Initiate_AccountDeletedWhileTheAgreementIsCreated_StopsTheAgreement()
     {
         using var db = CreateDbContext();
@@ -2237,8 +2281,9 @@ public class SubscriptionsControllerTests : ControllerTestBase
             Assert.Contains("no Vipps agreement id", refused.MessageText);
             Assert.Contains("20261220150000_SubscriptionAgreementIdIndexSkipsEmpty", await db.Database.GetAppliedMigrationsAsync(ct));
 
-            db.Subscriptions.Remove(await db.Subscriptions.FirstAsync(ct));
-            await db.SaveChangesAsync(ct);
+            // The later migrations are already undone, so the row is removed without loading columns they added.
+            var first = await db.Subscriptions.MinAsync(s => s.Id, ct);
+            await db.Subscriptions.Where(s => s.Id == first).ExecuteDeleteAsync(ct);
             await migrator.MigrateAsync("20261220143158_SubscriptionAgreementStopAlerted", cancellationToken: ct);
             Assert.DoesNotContain("20261220150000_SubscriptionAgreementIdIndexSkipsEmpty", await db.Database.GetAppliedMigrationsAsync(ct));
         }

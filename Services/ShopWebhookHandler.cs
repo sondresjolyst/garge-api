@@ -56,8 +56,11 @@ namespace garge_api.Services
                 switch (payload.Name)
                 {
                     case "AUTHORIZED":
+                        // Checked before the status changes, since a finished order of a deleted account has no address
+                        // to fill in again.
+                        var addressErased = await DeletedAccountErasure.AddressErasedAsync(db, order, cancellationToken);
                         order.Status = OrderStatus.Reserved;
-                        await TryPopulateShippingFromVippsAsync(order);
+                        if (!addressErased) await TryPopulateShippingFromVippsAsync(order);
                         break;
                     case "CAPTURED":
                         // A partial capture leaves the order Reserved until the whole amount is captured.

@@ -77,6 +77,21 @@ namespace garge_api.Models.Shop
 
         public DateTime IssuedAt { get; set; } = DateTime.UtcNow;
 
+        /// <summary>
+        /// The buyer's name when the document was issued, so the account can be erased while the document keeps it.
+        /// Null on a document of a deleted account issued before the snapshot was kept.
+        /// </summary>
+        [MaxLength(101)]
+        public string? BuyerName { get; set; }
+
+        /// <summary>The buyer's email when the document was issued.</summary>
+        [MaxLength(256)]
+        public string? BuyerEmail { get; set; }
+
+        /// <summary>The shipping or billing address when the document was issued.</summary>
+        [MaxLength(500)]
+        public string? BuyerAddress { get; set; }
+
         [Required]
         public required byte[] PdfData { get; set; }
     }

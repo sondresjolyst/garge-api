@@ -43,6 +43,13 @@ namespace garge_api.Models.Shop
         [MaxLength(500)]
         public string? ShippingAddress { get; set; }
 
+        /// <summary>
+        /// The buyer's name, kept when the account is deleted while the order is still open, so an invoice issued
+        /// later still names the buyer. Cleared with the address once the order is finished.
+        /// </summary>
+        [MaxLength(101)]
+        public string? BuyerName { get; set; }
+
         public DateTime? ShippedAt { get; set; }
 
         public bool IsTest { get; set; }

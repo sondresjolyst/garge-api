@@ -297,6 +297,25 @@ public class ShopControllerTests : ControllerTestBase
     }
 
     [Fact]
+    public async Task RegenerateInvoice_OfADeletedAccountsIssuedInvoice_IsRefused()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-gone", UserName = "deleted-user-gone", FirstName = "Deleted", LastName = "User", IsDeleted = true });
+        var order = new Order { UserId = "user-gone", VippsOrderId = "garge-order-regen-gone", TotalInOre = 10000, Status = OrderStatus.Paid };
+        await db.Orders.AddAsync(order, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        db.Invoices.Add(new Invoice { OrderId = order.Id, AmountInOre = 10000, PdfData = [1] });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var invoice = new Mock<IInvoiceService>();
+        var ctrl = CreateController(db, invoice: invoice.Object, settings: new AppSettings { Id = 1, VippsShopWebhookSecret = "secret" });
+
+        var result = await ctrl.RegenerateInvoice(order.Id);
+
+        Assert.Contains("deleted", Assert.IsType<ConflictObjectResult>(result).Value as string);
+        invoice.Verify(i => i.GenerateAndStoreAsync(It.IsAny<int>(), It.IsAny<bool>()), Times.Never);
+    }
+
+    [Fact]
     public async Task RegenerateInvoice_NotPaid_ReturnsBadRequest()
     {
         using var db = CreateDbContext();
@@ -365,6 +384,44 @@ public class ShopControllerTests : ControllerTestBase
         Assert.Equal(200, result);
         var updated = await db.Orders.FindAsync(new object?[] { order.Id }, TestContext.Current.CancellationToken);
         Assert.Equal("Mårvegen 21a, 4347 Lye, Norway", updated!.ShippingAddress);
+    }
+
+    [Fact]
+    public async Task Webhook_LateAuthorizedEvent_DoesNotFillInTheAddressOfAFinishedOrderOfADeletedAccount()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-gone", UserName = "deleted-user-gone", FirstName = "Deleted", LastName = "User", IsDeleted = true });
+        var order = new Order
+        {
+            UserId = "user-gone",
+            VippsOrderId = "garge-order-000009",
+            TotalInOre = 10000,
+            Status = OrderStatus.Cancelled
+        };
+        await db.Orders.AddAsync(order, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var vipps = MockVipps();
+        vipps.Setup(v => v.GetPaymentAsync(order.VippsOrderId, order.IsTest))
+            .ReturnsAsync(new VippsPayment { Reference = order.VippsOrderId, State = "AUTHORIZED", ProfileSub = "sub-abc" });
+        vipps.Setup(v => v.GetUserInfoAsync("sub-abc", false))
+            .ReturnsAsync(new VippsUserInfo { Address = new VippsAddress { Formatted = "Mårvegen 21a, 4347 Lye, Norway" } });
+        var body = JsonSerializer.Serialize(new
+        {
+            reference = order.VippsOrderId,
+            pspReference = "psp-9",
+            name = "AUTHORIZED",
+            success = true,
+            amount = new { value = 10000, currency = "NOK" },
+            msn = "msn-prod"
+        });
+        var ctrl = CreateWebhook(db, vipps: vipps, settings: new AppSettings { Id = 1, VippsShopWebhookSecret = "secret" });
+        SetupValidWebhookRequest(ctrl, body);
+
+        Assert.Equal(200, await ctrl.Webhook());
+
+        var updated = await db.Orders.AsNoTracking().SingleAsync(o => o.Id == order.Id, TestContext.Current.CancellationToken);
+        Assert.Null(updated.ShippingAddress);
     }
 
     [Fact]
@@ -509,6 +566,59 @@ public class ShopControllerTests : ControllerTestBase
         await c2.Webhook();
 
         Assert.Equal(1, await db.ProcessedWebhookEvents.CountAsync(e => e.Id == "psp-once", TestContext.Current.CancellationToken));
+    }
+
+    private static CreateOrderDto OneItem(int itemId) => new()
+    {
+        Items = [new OrderItemRequestDto { ShopItemId = itemId, Quantity = 1 }],
+        PhoneNumber = "4791234567",
+        ShippingAddress = "Testgata 1, 0001 Oslo"
+    };
+
+    [Fact]
+    public async Task Checkout_ForADeletedAccount_IsRefused()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L", IsDeleted = true });
+        var item = new ShopItem { Name = "Sensor", PriceInOre = 5000, IsActive = true, StockCount = 3 };
+        await db.ShopItems.AddAsync(item, TestContext.Current.CancellationToken);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var vipps = MockVipps();
+
+        var result = await CreateController(db, vipps: vipps).Checkout(OneItem(item.Id));
+
+        var denied = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(403, denied.StatusCode);
+        Assert.Contains("accountDeleted", JsonSerializer.Serialize(denied.Value));
+        Assert.Empty(db.Orders);
+        Assert.DoesNotContain(vipps.Invocations, i => i.Method.Name == nameof(IVippsService.CreatePaymentAsync));
+    }
+
+    [Fact]
+    public async Task Checkout_WhenTheAccountIsDeletedAsTheOrderIsSaved_IsRefused_OnPostgres()
+    {
+        var itemId = 0;
+        await DeleteDuringSaveInterceptor<Order>.RunAsync("user-1",
+            async seed =>
+            {
+                seed.Users.Add(new User { Id = "user-1", UserName = "u", Email = "u@x", FirstName = "F", LastName = "L" });
+                var item = new ShopItem { Name = "Sensor", PriceInOre = 5000, IsActive = true, StockCount = 3 };
+                seed.ShopItems.Add(item);
+                await seed.SaveChangesAsync(TestContext.Current.CancellationToken);
+                itemId = item.Id;
+            },
+            async (db, check) =>
+            {
+                var vipps = MockVipps();
+
+                var result = await CreateController(db, vipps: vipps).Checkout(OneItem(itemId));
+
+                var denied = Assert.IsType<ObjectResult>(result);
+                Assert.Equal(403, denied.StatusCode);
+                Assert.Empty(check.Orders);
+                Assert.Equal(3, (await check.ShopItems.SingleAsync(TestContext.Current.CancellationToken)).StockCount);
+                Assert.DoesNotContain(vipps.Invocations, i => i.Method.Name == nameof(IVippsService.CreatePaymentAsync));
+            }, TestContext.Current.CancellationToken);
     }
 
     [Fact]
