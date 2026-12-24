@@ -22,12 +22,14 @@ namespace garge_api.Migrations
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
+            // Fill the nulls here instead of through defaultValue, which would leave DEFAULT 0 on the column.
+            migrationBuilder.Sql("""UPDATE "BatteryChargeEvents" SET "RestingAtTime" = 0 WHERE "RestingAtTime" IS NULL;""");
+
             migrationBuilder.AlterColumn<float>(
                 name: "RestingAtTime",
                 table: "BatteryChargeEvents",
                 type: "real",
                 nullable: false,
-                defaultValue: 0f,
                 oldClrType: typeof(float),
                 oldType: "real",
                 oldNullable: true);
