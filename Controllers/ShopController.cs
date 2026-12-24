@@ -1,3 +1,4 @@
+using Mapster;
 using MapsterMapper;
 using garge_api.Constants;
 using garge_api.Controllers.Common;
@@ -262,14 +263,13 @@ namespace garge_api.Controllers
         [Authorize(Policy = "Admin")]
         public async Task<IActionResult> GetOrders()
         {
+            // A projection, so the query reads only the length of each invoice PDF and never its bytes.
             var orders = await _context.Orders
-                .Include(o => o.OrderItems).ThenInclude(oi => oi.ShopItem)
-                .Include(o => o.User)
-                .Include(o => o.Invoice)
                 .OrderByDescending(o => o.CreatedAt)
+                .ProjectToType<AdminOrderResponseDto>(_mapper.Config)
                 .ToListAsync();
 
-            return Ok(_mapper.Map<List<AdminOrderResponseDto>>(orders));
+            return Ok(orders);
         }
 
         [HttpPost("orders/{id}/capture")]

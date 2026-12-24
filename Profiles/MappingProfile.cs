@@ -105,6 +105,7 @@ public class MappingProfile : IRegister
             .Map(d => d.Status, s => s.Status.ToString())
             .Map(d => d.Items, s => s.OrderItems)
             .Map(d => d.HasInvoice, s => s.Invoice != null)
+            .Map(d => d.HasInvoicePdf, s => s.Invoice != null && s.Invoice.PdfData.Length > 0)
             .Map(d => d.UserEmail, s => s.User != null ? s.User.Email ?? string.Empty : string.Empty)
             .Map(d => d.UserName, s => s.User != null ? s.User.FirstName + " " + s.User.LastName : string.Empty);
     }

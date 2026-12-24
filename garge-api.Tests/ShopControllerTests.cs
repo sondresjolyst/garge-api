@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using MapsterMapper;
 using Moq;
 using System.Text;
 using System.Text.Json;
@@ -56,7 +57,7 @@ public class ShopControllerTests : ControllerTestBase
     private ShopController CreateController(
         ApplicationDbContext db, string userId = "user-1",
         Mock<IVippsService>? vipps = null, IInvoiceService? invoice = null,
-        AppSettings? settings = null)
+        AppSettings? settings = null, IMapper? mapper = null)
     {
         var ctrl = new ShopController(
             db, (vipps ?? MockVipps()).Object,
@@ -64,7 +65,7 @@ public class ShopControllerTests : ControllerTestBase
             MockSettingsCache(settings).Object,
             MockPush().Object,
             AppOpts(),
-            MockMapper.Object,
+            mapper ?? MockMapper.Object,
             NullLogger<ShopController>.Instance);
         ctrl.ControllerContext = MakeControllerContext(userId);
         return ctrl;
@@ -312,6 +313,30 @@ public class ShopControllerTests : ControllerTestBase
 
         Assert.Contains("credit note", Assert.IsType<ConflictObjectResult>(result).Value as string);
         invoice.Verify(i => i.GenerateAndStoreAsync(It.IsAny<int>(), It.IsAny<bool>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task AdminOrders_TellWhetherTheInvoicePdfIsStored()
+    {
+        using var db = CreateDbContext();
+        db.Users.Add(new User { Id = "user-1", UserName = "buyer", Email = "buyer@example.com", FirstName = "Ada", LastName = "Buyer" });
+        var none = new Order { UserId = "user-1", TotalInOre = 10000, Status = OrderStatus.Paid };
+        var missing = new Order { UserId = "user-1", TotalInOre = 10000, Status = OrderStatus.Paid };
+        var stored = new Order { UserId = "user-1", TotalInOre = 10000, Status = OrderStatus.Paid };
+        db.Orders.AddRange(none, missing, stored);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        db.Invoices.AddRange(
+            new Invoice { OrderId = missing.Id, AmountInOre = 10000, PdfData = [] },
+            new Invoice { OrderId = stored.Id, AmountInOre = 10000, PdfData = [1, 2, 3] });
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        var ctrl = CreateController(db, mapper: RealMapper);
+
+        var rows = Assert.IsType<List<AdminOrderResponseDto>>(Assert.IsType<OkObjectResult>(await ctrl.GetOrders()).Value);
+
+        Assert.Equal((false, false), rows.Where(r => r.Id == none.Id).Select(r => (r.HasInvoice, r.HasInvoicePdf)).Single());
+        Assert.Equal((true, false), rows.Where(r => r.Id == missing.Id).Select(r => (r.HasInvoice, r.HasInvoicePdf)).Single());
+        Assert.Equal((true, true), rows.Where(r => r.Id == stored.Id).Select(r => (r.HasInvoice, r.HasInvoicePdf)).Single());
+        Assert.Contains("\"hasInvoicePdf\":true", JsonSerializer.Serialize(rows, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
     }
 
     [Fact]

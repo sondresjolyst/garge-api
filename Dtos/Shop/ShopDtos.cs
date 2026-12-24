@@ -132,6 +132,8 @@ namespace garge_api.Dtos.Shop
         public string? ShippingAddress { get; set; }
         public DateTime? ShippedAt { get; set; }
         public bool HasInvoice { get; set; }
+        /// <summary>Whether the order's invoice has its PDF stored.</summary>
+        public bool HasInvoicePdf { get; set; }
         public bool IsTest { get; set; }
         public List<OrderItemResponseDto> Items { get; set; } = [];
         public DateTime CreatedAt { get; set; }
