@@ -27,12 +27,12 @@ namespace garge_api.Services
         Task<int> RetryMissingPdfsAsync(CancellationToken ct = default);
 
         /// <summary>
-        /// Generate the invoice for an order and email the buyer. Idempotent by default: if an
-        /// invoice already exists for the order, the call is a no-op and returns the existing id.
-        /// Pass <paramref name="force"/> = true to re-render the PDF and re-send the email,
-        /// reusing the same invoice row.
+        /// Generate the invoice for an order and email the buyer. Returns the existing id without
+        /// changes when the invoice has a stored PDF, since an issued invoice is never made again.
+        /// An invoice whose PDF is missing gets it made, unless an attempt started within the retry
+        /// wait. Pass <paramref name="skipRetryWait"/> = true to make a missing PDF at once.
         /// </summary>
-        Task<int> GenerateAndStoreAsync(int orderId, bool force = false);
+        Task<int> GenerateAndStoreAsync(int orderId, bool skipRetryWait = false);
 
         /// <summary>
         /// Generate the invoice for a single recurring charge against a Vipps subscription

@@ -15,11 +15,12 @@ namespace garge_api.Tests;
 public class InvoiceServiceTests
 {
     private static (InvoiceService svc, ApplicationDbContext db, Mock<IEmailService> email, Mock<IPdfRenderer> pdf) Create(
-        Mock<IPdfRenderer>? pdfRenderer = null, Mock<IVippsService>? vipps = null, Func<ApplicationDbContext, IVatThresholdService>? vat = null)
+        Mock<IPdfRenderer>? pdfRenderer = null, Mock<IVippsService>? vipps = null, Func<ApplicationDbContext, IVatThresholdService>? vat = null,
+        string? dbName = null)
     {
         var db = new ApplicationDbContext(
             new DbContextOptionsBuilder<ApplicationDbContext>()
-                .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+                .UseInMemoryDatabase(dbName ?? Guid.NewGuid().ToString()).Options);
 
         var serviceProvider = new Mock<IServiceProvider>();
         serviceProvider.Setup(sp => sp.GetService(typeof(ApplicationDbContext))).Returns(db);
@@ -75,7 +76,7 @@ public class InvoiceServiceTests
     }
 
     [Fact]
-    public async Task GenerateAndStoreAsync_ExistingNonEmptyInvoiceWithoutForce_ShortCircuits()
+    public async Task GenerateAndStoreAsync_ExistingNonEmptyInvoice_ShortCircuits()
     {
         var (svc, db, email, pdf) = Create();
         var order = await SeedPaidOrderAsync(db);
@@ -136,7 +137,7 @@ public class InvoiceServiceTests
     }
 
     [Fact]
-    public async Task GenerateAndStoreAsync_PdfBeingMade_WithoutForce_ShortCircuits()
+    public async Task GenerateAndStoreAsync_PdfBeingMade_WithoutSkippingTheWait_ShortCircuits()
     {
         // Another caller started the PDF moments ago. Making it again would email twice.
         var (svc, db, email, pdf) = Create();
@@ -156,21 +157,41 @@ public class InvoiceServiceTests
     }
 
     [Fact]
-    public async Task GenerateAndStoreAsync_ExistingRow_WithForce_RegeneratesAndEmails()
+    public async Task GenerateAndStoreAsync_IssuedInvoice_SkippingTheWait_IsKeptAsItIs()
     {
-        // Admin retry path: force=true must re-render and re-email, reusing the
-        // same row (and id) so the invoice number stays sequential.
         var (svc, db, email, pdf) = Create();
         var order = await SeedPaidOrderAsync(db);
-        var existing = new Invoice { OrderId = order.Id, IssuedAt = DateTime.UtcNow.AddDays(-1), PdfData = [9, 9, 9] };
+        var issuedAt = DateTime.UtcNow.AddDays(-1);
+        var existing = new Invoice { OrderId = order.Id, IssuedAt = issuedAt, PdfData = [9, 9, 9] };
         db.Invoices.Add(existing);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        var id = await svc.GenerateAndStoreAsync(order.Id, force: true);
+        var id = await svc.GenerateAndStoreAsync(order.Id, skipRetryWait: true);
 
         Assert.Equal(existing.Id, id);
-        var saved = await db.Invoices.SingleAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(new byte[] { 1, 2, 3 }, saved.PdfData);
+        var saved = await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(new byte[] { 9, 9, 9 }, saved.PdfData);
+        Assert.Equal(issuedAt, saved.IssuedAt);
+        pdf.Verify(p => p.RenderAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        email.Verify(e => e.SendEmailAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<IReadOnlyList<EmailAttachment>?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GenerateAndStoreAsync_PdfBeingMade_SkippingTheWait_MakesItAndEmails()
+    {
+        // An admin makes a missing PDF at once instead of waiting for the retry job.
+        var (svc, db, email, pdf) = Create();
+        var order = await SeedPaidOrderAsync(db);
+        var pending = new Invoice { OrderId = order.Id, IssuedAt = DateTime.UtcNow, PdfData = [], PdfAttemptedAt = DateTime.UtcNow };
+        db.Invoices.Add(pending);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var id = await svc.GenerateAndStoreAsync(order.Id, skipRetryWait: true);
+
+        Assert.Equal(pending.Id, id);
+        Assert.Equal(new byte[] { 1, 2, 3 }, (await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).PdfData);
         pdf.Verify(p => p.RenderAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
         email.Verify(e => e.SendEmailAsync(
             It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
@@ -178,23 +199,31 @@ public class InvoiceServiceTests
     }
 
     [Fact]
-    public async Task GenerateAndStoreAsync_ForceRegenerateOnExistingInvoice_KeepsRowOnRenderFail()
+    public async Task GenerateAndStoreAsync_PdfStoredByAnotherCallerWhileRendering_KeepsTheStoredOne()
     {
+        // The retry job can store the PDF while an admin's render is still running.
+        var dbName = Guid.NewGuid().ToString();
         var pdf = new Mock<IPdfRenderer>();
-        pdf.Setup(p => p.RenderAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new Exception("chromium gone"));
-        var (svc, db, _, _) = Create(pdf);
+        pdf.Setup(p => p.RenderAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string _, CancellationToken _) =>
+            {
+                await using var other = new ApplicationDbContext(
+                    new DbContextOptionsBuilder<ApplicationDbContext>().UseInMemoryDatabase(dbName).Options);
+                (await other.Invoices.SingleAsync()).PdfData = [7, 7, 7];
+                await other.SaveChangesAsync();
+                return new byte[] { 1, 2, 3 };
+            });
+        var (svc, db, email, _) = Create(pdf, dbName: dbName);
         var order = await SeedPaidOrderAsync(db);
-        var existing = new Invoice { OrderId = order.Id, IssuedAt = DateTime.UtcNow.AddDays(-1), PdfData = [9, 9, 9] };
-        db.Invoices.Add(existing);
+        db.Invoices.Add(new Invoice { OrderId = order.Id, IssuedAt = DateTime.UtcNow, PdfData = [] });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        await Assert.ThrowsAsync<Exception>(() => svc.GenerateAndStoreAsync(order.Id, force: true));
+        await svc.GenerateAndStoreAsync(order.Id, skipRetryWait: true);
 
-        // Force regenerate over a complete invoice must NOT throw away the existing
-        // PDF bytes when the new render fails.
-        var saved = await db.Invoices.SingleAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(existing.Id, saved.Id);
-        Assert.Equal(new byte[] { 9, 9, 9 }, saved.PdfData);
+        Assert.Equal(new byte[] { 7, 7, 7 }, (await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).PdfData);
+        email.Verify(e => e.SendEmailAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<IReadOnlyList<EmailAttachment>?>()), Times.Never);
     }
 
     [Fact]
@@ -505,15 +534,21 @@ public class InvoiceServiceTests
     }
 
     [Fact]
-    public async Task RegeneratingAnOrderInvoice_KeepsItsDate()
+    public async Task MakingAMissingPdfAgain_KeepsTheInvoiceDate()
     {
-        var (svc, db, _, _) = Create();
+        var pdf = new Mock<IPdfRenderer>();
+        pdf.SetupSequence(p => p.RenderAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Exception("chromium gone"))
+            .ReturnsAsync(new byte[] { 1, 2, 3 });
+        var (svc, db, _, _) = Create(pdf);
         var order = await SeedPaidOrderAsync(db);
-        await svc.GenerateAndStoreAsync(order.Id);
+        await Assert.ThrowsAsync<Exception>(() => svc.GenerateAndStoreAsync(order.Id));
         var issued = (await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).IssuedAt;
 
         await Task.Delay(20, TestContext.Current.CancellationToken);
-        await svc.GenerateAndStoreAsync(order.Id, force: true);
+        await svc.GenerateAndStoreAsync(order.Id, skipRetryWait: true);
+
+        Assert.Equal(new byte[] { 1, 2, 3 }, (await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).PdfData);
 
         Assert.Equal(issued, (await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken)).IssuedAt);
     }
@@ -525,7 +560,7 @@ public class InvoiceServiceTests
         var (svc, db, _, _) = Create(vat: _ => vat.Object);
         var order = await SeedPaidOrderAsync(db);
         await svc.GenerateAndStoreAsync(order.Id);
-        await svc.GenerateAndStoreAsync(order.Id, force: true);
+        await svc.GenerateAndStoreAsync(order.Id, skipRetryWait: true);
         vat.Verify(v => v.CheckAsync(It.IsAny<DateTime>(), It.IsAny<CancellationToken>()), Times.Once);
 
         var subVat = new Mock<IVatThresholdService>();
