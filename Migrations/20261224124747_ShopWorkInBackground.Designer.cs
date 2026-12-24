@@ -12,7 +12,7 @@ using garge_api.Models;
 namespace garge_api.Migrations;
 
 [DbContext(typeof(ApplicationDbContext))]
-[Migration("20261224122635_ShopWorkInBackground")]
+[Migration("20261224124747_ShopWorkInBackground")]
 partial class ShopWorkInBackground
 {
     /// <inheritdoc />
@@ -1846,6 +1846,9 @@ partial class ShopWorkInBackground
 
                 b.Property<DateTime?>("PdfAttemptedAt")
                     .HasColumnType("timestamp with time zone");
+
+                b.Property<int>("PdfAttempts")
+                    .HasColumnType("integer");
 
                 b.Property<byte[]>("PdfData")
                     .IsRequired()

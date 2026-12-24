@@ -84,6 +84,9 @@ namespace garge_api.Models.Shop
         /// </summary>
         public DateTime? PdfAttemptedAt { get; set; }
 
+        /// <summary>How many times the PDF was tried. The wait before the next try grows with it.</summary>
+        public int PdfAttempts { get; set; }
+
         public DateTime IssuedAt { get; set; } = DateTime.UtcNow;
 
         /// <summary>

@@ -63,6 +63,13 @@ namespace garge_api.Services
                          .Select(i => i.Id).ToListAsync(ct))
                 found.Add(($"gave-up:invoice-email:{id}", $"Invoice #{id:D4} was not emailed to the buyer within {InvoiceService.EmailRetryFor.Days} days. Send it by hand."));
 
+            // A sale whose PDF never rendered within the week. Older ones are left out, as for sales without an invoice.
+            foreach (var id in await db.Invoices.AsNoTracking()
+                         .Where(i => i.PdfData.Length == 0 && i.CreditsInvoiceId == null && i.ReplacesInvoiceId == null
+                             && i.PdfAttemptedAt != null && i.IssuedAt < since && i.IssuedAt >= since.AddDays(-30))
+                         .Select(i => i.Id).ToListAsync(ct))
+                found.Add(($"gave-up:invoice-pdf:{id}", $"The PDF of invoice #{id:D4} could not be made within {InvoiceService.EmailRetryFor.Days} days. Make it again from the order in admin, or by hand for a subscription charge."));
+
             foreach (var id in await db.Invoices.AsNoTracking()
                          .Where(i => i.ForRefund && (i.PdfData.Length == 0 || i.EmailedAt == null) && i.IssuedAt < since
                              && (i.EmailAttempts > 0 || i.PdfAttemptedAt != null))

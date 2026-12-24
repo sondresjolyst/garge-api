@@ -258,15 +258,19 @@ namespace garge_api.Services
         /// <summary>How long a PDF counts as being made before the retry job tries it again.</summary>
         internal static readonly TimeSpan PdfRetryAfter = TimeSpan.FromMinutes(5);
 
+        // The wait before a PDF is tried again: never shorter than a render in progress, and growing to six hours.
+        private static TimeSpan PdfWait(int attempts) => WorkRetry.Backoff(attempts) > PdfRetryAfter ? WorkRetry.Backoff(attempts) : PdfRetryAfter;
+
         private static bool NeedsPdf(Invoice invoice) =>
             invoice.PdfData.Length == 0
-            && (invoice.PdfAttemptedAt == null || DateTime.UtcNow - invoice.PdfAttemptedAt >= PdfRetryAfter);
+            && (invoice.PdfAttemptedAt == null || DateTime.UtcNow - invoice.PdfAttemptedAt >= PdfWait(invoice.PdfAttempts));
 
         // The invoice row stays when the PDF fails, so the sale is never lost. The retry job makes it later.
         // Returns false when another caller stored the PDF first. That PDF is kept and loaded into the invoice.
         private async Task<bool> RenderAsync(ApplicationDbContext db, Invoice invoice, string html)
         {
             invoice.PdfAttemptedAt = DateTime.UtcNow;
+            invoice.PdfAttempts++;
             await db.SaveChangesAsync();
             byte[] pdf;
             try
@@ -324,16 +328,19 @@ namespace garge_api.Services
                 var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var now = DateTime.UtcNow;
                 var cutoff = now - PdfRetryAfter;
+                var since = now - EmailRetryFor;
+                // A sale's PDF is tried for as long as its email is. Then the admins are told, and an admin can still
+                // make it from the order.
                 pending = (await db.Invoices.AsNoTracking()
                         .Where(i => i.PdfData.Length == 0 && i.CreditsInvoiceId == null && i.ReplacesInvoiceId == null
-                                    && (i.PdfAttemptedAt == null || i.PdfAttemptedAt <= cutoff))
-                        .Select(i => new { i.Id, i.OrderId, i.SubscriptionId, i.VippsChargeId, i.AmountInOre, i.IssuedAt })
+                                    && i.IssuedAt >= since && (i.PdfAttemptedAt == null || i.PdfAttemptedAt <= cutoff))
+                        .Select(i => new { i.Id, i.OrderId, i.SubscriptionId, i.VippsChargeId, i.AmountInOre, i.IssuedAt, i.PdfAttempts, i.PdfAttemptedAt })
                         .ToListAsync(ct))
+                    .Where(i => i.PdfAttemptedAt == null || now - i.PdfAttemptedAt >= PdfWait(i.PdfAttempts))
                     .Select(i => (i.Id, i.OrderId, i.SubscriptionId, i.VippsChargeId, i.AmountInOre, i.IssuedAt))
                     .ToList();
                 // VAT corrections whose PDFs or email did not go through.
                 // The tries of a correction email are counted on its new invoice.
-                var since = now - EmailRetryFor;
                 corrections = EmailDue((await db.Invoices.AsNoTracking()
                     .Where(i => i.VatCorrectedAt != null && i.VatCorrectionEmailedAt == null && i.VatCorrectedAt <= cutoff && i.VatCorrectedAt >= since)
                     .Join(db.Invoices.AsNoTracking(), o => (int?)o.Id, r => r.ReplacesInvoiceId,

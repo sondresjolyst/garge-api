@@ -430,6 +430,44 @@ public class ShopWorkTests
     });
 
     [Fact]
+    public async Task AnInvoicePdfThatKeptFailingForAWeek_TellsTheAdminsOnce_AndIsNotTriedAgain_TillAnAdminMakesIt() => await RunAsync(async options =>
+    {
+        int orderId, invoiceId;
+        Mock<ISecurityNotifier> notifier;
+        await using (var db = new ApplicationDbContext(options))
+        {
+            orderId = await SeedOrderAsync(db, OrderStatus.Paid);
+            await db.Orders.Where(o => o.Id == orderId).ExecuteUpdateAsync(s => s.SetProperty(o => o.ConfirmationSentAt, DateTime.UtcNow), Ct);
+            var invoice = new Invoice
+            {
+                OrderId = orderId, AmountInOre = 50000, IssuedAt = DateTime.UtcNow.AddDays(-8), PdfData = [],
+                PdfAttempts = 40, PdfAttemptedAt = DateTime.UtcNow.AddHours(-7)
+            };
+            db.Invoices.Add(invoice);
+            await db.SaveChangesAsync(Ct);
+            invoiceId = invoice.Id;
+            notifier = await AdminAsync(db);
+        }
+        var failing = new Mock<IPdfRenderer>();
+        failing.Setup(p => p.RenderAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new TimeoutException("render failed"));
+        var email = new RecordingEmail();
+        await using var services = Services(options, email, failing.Object, notifier.Object);
+
+        await services.GetRequiredService<ShopWork>().RunAsync(Ct);
+        await services.GetRequiredService<ShopWork>().RunAsync(Ct);
+
+        failing.Verify(p => p.RenderAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        notifier.Verify(n => n.NotifyUserAsync("admin-1", It.IsAny<string>(), It.Is<string>(m => m.Contains($"PDF of invoice #{invoiceId:D4}")),
+            It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+
+        // The regenerate in admin still makes it.
+        await using var working = Services(options, email);
+        await working.CreateScope().ServiceProvider.GetRequiredService<IInvoiceService>().GenerateAndStoreAsync(orderId, skipRetryWait: true);
+        await using var check = new ApplicationDbContext(options);
+        Assert.True((await check.Invoices.AsNoTracking().SingleAsync(i => i.Id == invoiceId, Ct)).PdfData.Length > 0);
+    });
+
+    [Fact]
     public async Task AnInvoiceEmail_IsStillTriedLongAfterItsTriesRanOut_WithinTheWeek() => await RunAsync(async options =>
     {
         await using (var db = new ApplicationDbContext(options))
@@ -536,7 +574,7 @@ public class ShopWorkTests
                 VALUES (1, 'u', 1, 'agr-pending', 0, now(), now()), (2, 'u', 1, 'agr-active', 1, now(), now());
                 """, Ct);
 
-            await migrator.MigrateAsync("20261224122635_ShopWorkInBackground", cancellationToken: Ct);
+            await migrator.MigrateAsync("20261224124747_ShopWorkInBackground", cancellationToken: Ct);
 
             Assert.Equal([1], await db.Orders.AsNoTracking().Where(o => o.ConfirmationSentAt == null).Select(o => o.Id).ToListAsync(Ct));
             Assert.Equal([1], await db.Subscriptions.AsNoTracking().Where(s => s.ActivationEmailedAt == null).Select(s => s.Id).ToListAsync(Ct));

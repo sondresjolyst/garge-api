@@ -93,6 +93,13 @@ public partial class ShopWorkInBackground : Migration
             nullable: false,
             defaultValue: 0);
 
+        migrationBuilder.AddColumn<int>(
+            name: "PdfAttempts",
+            table: "Invoices",
+            type: "integer",
+            nullable: false,
+            defaultValue: 0);
+
         migrationBuilder.CreateTable(
             name: "AdminAlerts",
             columns: table => new
@@ -169,6 +176,10 @@ public partial class ShopWorkInBackground : Migration
 
         migrationBuilder.DropColumn(
             name: "EmailAttempts",
+            table: "Invoices");
+
+        migrationBuilder.DropColumn(
+            name: "PdfAttempts",
             table: "Invoices");
     }
 }
