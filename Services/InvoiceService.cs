@@ -30,7 +30,7 @@ namespace garge_api.Services
             _logger = logger;
         }
 
-        public async Task<int> GenerateAndStoreAsync(int orderId, bool force = false)
+        public async Task<int> GenerateAndStoreAsync(int orderId, bool skipRetryWait = false)
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -44,7 +44,13 @@ namespace garge_api.Services
             var settings = await db.AppSettings.FindAsync(1) ?? new AppSettings();
 
             var invoice = await db.Invoices.FirstOrDefaultAsync(i => i.OrderId == orderId);
-            if (invoice != null && !force && !NeedsPdf(invoice))
+            // An issued invoice is kept as it is. A correction goes through a credit note.
+            if (invoice is { PdfData.Length: > 0 })
+            {
+                _logger.LogInformation("Invoice {InvoiceId} for order {OrderId} is issued and kept as it is", invoice.Id, orderId);
+                return invoice.Id;
+            }
+            if (invoice != null && !skipRetryWait && !NeedsPdf(invoice))
             {
                 _logger.LogInformation("Invoice {InvoiceId} already exists or is in progress for order {OrderId}, skipped", invoice.Id, orderId);
                 return invoice.Id;
@@ -66,7 +72,7 @@ namespace garge_api.Services
             if (wasNewRow) await CheckVatThresholdAsync(scope);
 
             var html = BuildInvoiceHtml(order, InvoiceBuyer.Of(invoice, InvoiceBuyer.Live(order)), settings, invoice.Id, invoice.IssuedAt);
-            await RenderAsync(db, invoice, html);
+            if (!await RenderAsync(db, invoice, html)) return invoice.Id;
 
             await EmailInvoiceAsync(db, invoice, Recipient(order.User), settings, html);
 
@@ -147,7 +153,7 @@ namespace garge_api.Services
 
             var html = BuildSubscriptionInvoiceHtml(subscription, InvoiceBuyer.Of(invoice, InvoiceBuyer.Live(subscription)),
                 settings, invoice.Id, invoice.IssuedAt, invoice.AmountInOre, invoice.VatPercentage);
-            await RenderAsync(db, invoice, html);
+            if (!await RenderAsync(db, invoice, html)) return invoice.Id;
 
             await EmailInvoiceAsync(db, invoice, Recipient(subscription.User), settings, html);
 
@@ -218,20 +224,53 @@ namespace garge_api.Services
             && (invoice.PdfAttemptedAt == null || DateTime.UtcNow - invoice.PdfAttemptedAt >= PdfRetryAfter);
 
         // The invoice row stays when the PDF fails, so the sale is never lost. The retry job makes it later.
-        private async Task RenderAsync(ApplicationDbContext db, Invoice invoice, string html)
+        // Returns false when another caller stored the PDF first. That PDF is kept and loaded into the invoice.
+        private async Task<bool> RenderAsync(ApplicationDbContext db, Invoice invoice, string html)
         {
             invoice.PdfAttemptedAt = DateTime.UtcNow;
             await db.SaveChangesAsync();
+            byte[] pdf;
             try
             {
-                invoice.PdfData = await _pdfRenderer.RenderAsync(html);
+                pdf = await _pdfRenderer.RenderAsync(html);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "PDF for invoice {InvoiceId} failed, it is retried later", invoice.Id);
                 throw;
             }
+            if (!await StoreIfMissingAsync(db, invoice, pdf))
+            {
+                _logger.LogInformation("PDF for invoice {InvoiceId} was stored by another caller and is kept", invoice.Id);
+                await db.Entry(invoice).ReloadAsync();
+                return false;
+            }
+            return true;
+        }
+
+        // On Postgres one conditional update writes the PDF, so of two writers only the first stores it.
+        // The in-memory test provider has no bulk update, so there the tracked invoice is saved after a check.
+        private static async Task<bool> StoreIfMissingAsync(ApplicationDbContext db, Invoice invoice, byte[] pdf)
+        {
+            if (db.Database.IsRelational())
+            {
+                var stored = await db.Invoices
+                    .Where(i => i.Id == invoice.Id && i.PdfData.Length == 0)
+                    .ExecuteUpdateAsync(u => u.SetProperty(i => i.PdfData, pdf)) == 1;
+                if (stored)
+                {
+                    var entry = db.Entry(invoice).Property(i => i.PdfData);
+                    entry.CurrentValue = pdf;
+                    entry.OriginalValue = pdf;
+                    entry.IsModified = false;
+                }
+                return stored;
+            }
+            if (await db.Invoices.AsNoTracking().AnyAsync(i => i.Id == invoice.Id && i.PdfData.Length > 0))
+                return false;
+            invoice.PdfData = pdf;
             await db.SaveChangesAsync();
+            return true;
         }
 
         public async Task<int> RetryMissingPdfsAsync(CancellationToken ct = default)
@@ -509,7 +548,8 @@ namespace garge_api.Services
                 .FirstAsync(i => i.Id == originalId, ct);
 
             var html = BuildRefundCreditNoteHtml(original, credited, note, settings);
-            if (note.PdfData.Length == 0) await RenderAsync(db, note, html);
+            // A caller that stored the PDF first sends the email, or the retry job does when it was not accepted.
+            if (note.PdfData.Length == 0 && !await RenderAsync(db, note, html)) return;
             if (note.EmailedAt != null) return;
 
             var buyerEmail = Recipient(original.Order?.User ?? original.Subscription?.User);
@@ -552,8 +592,11 @@ namespace garge_api.Services
 
             var creditHtml = BuildCreditNoteHtml(original, creditNote, replacement, settings);
             var invoiceHtml = BuildReplacementInvoiceHtml(original, replacement, creditNote, settings);
-            if (creditNote.PdfData.Length == 0) await RenderAsync(db, creditNote, creditHtml);
-            if (replacement.PdfData.Length == 0) await RenderAsync(db, replacement, invoiceHtml);
+            var storedHere = true;
+            if (creditNote.PdfData.Length == 0) storedHere &= await RenderAsync(db, creditNote, creditHtml);
+            if (replacement.PdfData.Length == 0) storedHere &= await RenderAsync(db, replacement, invoiceHtml);
+            // A caller that stored a PDF first sends the email. The retry job sends it while it is not marked sent.
+            if (!storedHere) return;
 
             var buyerEmail = Recipient(original.Order?.User ?? original.Subscription?.User);
             if (!string.IsNullOrEmpty(buyerEmail))

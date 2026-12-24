@@ -7,10 +7,14 @@ using garge_api.Models.Shop;
 using garge_api.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using MapsterMapper;
 using Moq;
+using Npgsql;
+using System.Data.Common;
 using System.Text;
 using System.Text.Json;
 using Xunit;
@@ -56,7 +60,7 @@ public class ShopControllerTests : ControllerTestBase
     private ShopController CreateController(
         ApplicationDbContext db, string userId = "user-1",
         Mock<IVippsService>? vipps = null, IInvoiceService? invoice = null,
-        AppSettings? settings = null)
+        AppSettings? settings = null, IMapper? mapper = null)
     {
         var ctrl = new ShopController(
             db, (vipps ?? MockVipps()).Object,
@@ -64,7 +68,7 @@ public class ShopControllerTests : ControllerTestBase
             MockSettingsCache(settings).Object,
             MockPush().Object,
             AppOpts(),
-            MockMapper.Object,
+            mapper ?? MockMapper.Object,
             NullLogger<ShopController>.Instance);
         ctrl.ControllerContext = MakeControllerContext(userId);
         return ctrl;
@@ -270,7 +274,7 @@ public class ShopControllerTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task RegenerateInvoice_AdminCall_PaidOrder_CallsServiceWithForce()
+    public async Task RegenerateInvoice_PaidOrderWithoutPdf_MakesItWithoutTheRetryWait()
     {
         using var db = CreateDbContext();
         var order = new Order
@@ -297,11 +301,10 @@ public class ShopControllerTests : ControllerTestBase
     }
 
     [Fact]
-    public async Task RegenerateInvoice_OfADeletedAccountsIssuedInvoice_IsRefused()
+    public async Task RegenerateInvoice_OfAnIssuedInvoice_IsRefused()
     {
         using var db = CreateDbContext();
-        db.Users.Add(new User { Id = "user-gone", UserName = "deleted-user-gone", FirstName = "Deleted", LastName = "User", IsDeleted = true });
-        var order = new Order { UserId = "user-gone", VippsOrderId = "garge-order-regen-gone", TotalInOre = 10000, Status = OrderStatus.Paid };
+        var order = new Order { UserId = "user-1", VippsOrderId = "garge-order-regen-issued", TotalInOre = 10000, Status = OrderStatus.Paid };
         await db.Orders.AddAsync(order, TestContext.Current.CancellationToken);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         db.Invoices.Add(new Invoice { OrderId = order.Id, AmountInOre = 10000, PdfData = [1] });
@@ -311,8 +314,125 @@ public class ShopControllerTests : ControllerTestBase
 
         var result = await ctrl.RegenerateInvoice(order.Id);
 
-        Assert.Contains("deleted", Assert.IsType<ConflictObjectResult>(result).Value as string);
+        Assert.Contains("credit note", Assert.IsType<ConflictObjectResult>(result).Value as string);
         invoice.Verify(i => i.GenerateAndStoreAsync(It.IsAny<int>(), It.IsAny<bool>()), Times.Never);
+    }
+
+    // Three orders of one buyer, an hour apart: no invoice, an invoice without its PDF, and one with it.
+    private static async Task<(Order None, Order Missing, Order Stored)> SeedAdminOrdersAsync(ApplicationDbContext db)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        db.Users.Add(new User { Id = "user-1", UserName = "buyer", Email = "buyer@example.com", FirstName = "Ada", LastName = "Buyer" });
+        var sensor = new ShopItem { Name = "Garge Sensor", PriceInOre = 50000, StockCount = 5, IsActive = true };
+        var charger = new ShopItem { Name = "Charger", PriceInOre = 20000, StockCount = 5, IsActive = true };
+        db.ShopItems.AddRange(sensor, charger);
+        var t0 = new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc);
+        Order Make(int hour, OrderStatus status) => new()
+        {
+            UserId = "user-1", TotalInOre = 70000, CapturedInOre = 70000, Status = status, VippsOrderId = $"garge-order-{hour}",
+            ShippingAddress = "Gate 1", CreatedAt = t0.AddHours(hour), UpdatedAt = t0.AddHours(hour)
+        };
+        var none = Make(0, OrderStatus.Reserved);
+        var missing = Make(1, OrderStatus.Paid);
+        var stored = Make(2, OrderStatus.Refunded);
+        db.Orders.AddRange(none, missing, stored);
+        await db.SaveChangesAsync(ct);
+        foreach (var order in new[] { none, missing, stored })
+            db.OrderItems.AddRange(
+                new OrderItem { OrderId = order.Id, ShopItemId = sensor.Id, Quantity = 1, PriceAtPurchaseInOre = 50000, UnitPriceExclVatInOre = 40000, VatPercentage = 25 },
+                new OrderItem { OrderId = order.Id, ShopItemId = charger.Id, Quantity = 2, PriceAtPurchaseInOre = 10000, UnitPriceExclVatInOre = 8000, VatPercentage = 25 });
+        db.Invoices.AddRange(
+            new Invoice { OrderId = missing.Id, AmountInOre = 70000, IssuedAt = t0, PdfData = [] },
+            new Invoice { OrderId = stored.Id, AmountInOre = 70000, IssuedAt = t0, PdfData = [1, 2, 3] });
+        await db.SaveChangesAsync(ct);
+        return (none, missing, stored);
+    }
+
+    // What the admin orders list answered before it became a projection: the orders with their includes, then mapped.
+    private static async Task<List<AdminOrderResponseDto>> IncludedAdminOrdersAsync(ApplicationDbContext db) =>
+        RealMapper.Map<List<AdminOrderResponseDto>>(await db.Orders.AsNoTracking()
+            .Include(o => o.OrderItems).ThenInclude(oi => oi.ShopItem)
+            .Include(o => o.User)
+            .Include(o => o.Invoice)
+            .OrderByDescending(o => o.CreatedAt)
+            .ToListAsync(TestContext.Current.CancellationToken));
+
+    private static void AssertAdminOrders(List<AdminOrderResponseDto> rows, List<AdminOrderResponseDto> included, (Order None, Order Missing, Order Stored) seeded)
+    {
+        var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        // Neither query orders the items, so they are compared in id order.
+        foreach (var row in rows.Concat(included)) row.Items = row.Items.OrderBy(i => i.Id).ToList();
+        Assert.Equal(JsonSerializer.Serialize(included, web), JsonSerializer.Serialize(rows, web));
+
+        Assert.Equal([seeded.Stored.Id, seeded.Missing.Id, seeded.None.Id], rows.Select(r => r.Id));
+        Assert.Equal(["Refunded", "Paid", "Reserved"], rows.Select(r => r.Status));
+        Assert.Equal([(true, true), (true, false), (false, false)], rows.Select(r => (r.HasInvoice, r.HasInvoicePdf)));
+        foreach (var row in rows)
+        {
+            Assert.Equal(("user-1", "buyer@example.com", "Ada Buyer"), (row.UserId, row.UserEmail, row.UserName));
+            Assert.Equal((70000, 70000, "Gate 1"), (row.TotalInOre, row.CapturedInOre, row.ShippingAddress));
+            Assert.Equal([("Garge Sensor", 1, 50000, 40000, 25), ("Charger", 2, 10000, 8000, 25)],
+                row.Items.OrderBy(i => i.Quantity).Select(i => (i.ShopItemName, i.Quantity, i.PriceAtPurchaseInOre, i.UnitPriceExclVatInOre, i.VatPercentage)));
+        }
+        Assert.Contains("\"hasInvoicePdf\":true", JsonSerializer.Serialize(rows, web));
+    }
+
+    [Fact]
+    public async Task AdminOrders_AnswerWhatTheIncludesDid_AndWhetherTheInvoicePdfIsStored()
+    {
+        using var db = CreateDbContext();
+        var seeded = await SeedAdminOrdersAsync(db);
+        var ctrl = CreateController(db, mapper: RealMapper);
+
+        var rows = Assert.IsType<List<AdminOrderResponseDto>>(Assert.IsType<OkObjectResult>(await ctrl.GetOrders()).Value);
+
+        AssertAdminOrders(rows, await IncludedAdminOrdersAsync(db), seeded);
+    }
+
+    // Records the SQL a context sends.
+    private sealed class SqlLog : DbCommandInterceptor
+    {
+        public List<string> Commands { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Commands.Add(command.CommandText);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task AdminOrders_OnPostgres_AnswerWhatTheIncludesDid_WithoutReadingThePdfs()
+    {
+        var connection = Environment.GetEnvironmentVariable("GARGE_TEST_POSTGRES");
+        Assert.SkipWhen(string.IsNullOrEmpty(connection), "GARGE_TEST_POSTGRES is not set.");
+        var ct = TestContext.Current.CancellationToken;
+        var builder = new NpgsqlConnectionStringBuilder(connection) { Database = "garge_orders_" + Guid.NewGuid().ToString("N") };
+        var sql = new SqlLog();
+        await using var db = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(builder.ConnectionString).AddInterceptors(sql).Options);
+        await db.Database.MigrateAsync(ct);
+        try
+        {
+            var seeded = await SeedAdminOrdersAsync(db);
+            db.ChangeTracker.Clear();
+            var ctrl = CreateController(db, mapper: RealMapper);
+
+            sql.Commands.Clear();
+            var rows = Assert.IsType<List<AdminOrderResponseDto>>(Assert.IsType<OkObjectResult>(await ctrl.GetOrders()).Value);
+            var query = Assert.Single(sql.Commands);
+
+            AssertAdminOrders(rows, await IncludedAdminOrdersAsync(db), seeded);
+            Assert.Contains("FROM \"Orders\"", query);
+            // The status name comes from the database, so nothing of the query runs on the client.
+            Assert.Contains("WHEN 1 THEN 'Paid'", query);
+            Assert.DoesNotContain("\"PdfData\"", query.Replace("length(i.\"PdfData\")", ""));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync(ct);
+        }
     }
 
     [Fact]
