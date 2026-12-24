@@ -635,6 +635,47 @@ public class InvoiceServiceTests
             It.Is<IReadOnlyList<EmailAttachment>?>(a => a!.Single().FileName == $"credit-note-{note.Id:D4}.pdf")), Times.Once);
     }
 
+    // A renderer that stores a PDF on the matching invoice through another context while it renders, as a second caller would.
+    private static Mock<IPdfRenderer> RacingRenderer(string dbName, Func<Invoice, bool> raced, Func<string, bool> racedPage)
+    {
+        var pdf = new Mock<IPdfRenderer>();
+        pdf.Setup(p => p.RenderAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string html, CancellationToken _) =>
+            {
+                if (!racedPage(html)) return new byte[] { 3 };
+                await using var other = new ApplicationDbContext(
+                    new DbContextOptionsBuilder<ApplicationDbContext>().UseInMemoryDatabase(dbName).Options);
+                other.Invoices.AsEnumerable().Single(raced).PdfData = [9];
+                await other.SaveChangesAsync();
+                return new byte[] { 2 };
+            });
+        return pdf;
+    }
+
+    [Fact]
+    public async Task RefundCredit_PdfStoredByAnotherCaller_IsEmailedOnceByTheRetry()
+    {
+        var dbName = Guid.NewGuid().ToString();
+        var (svc, db, email, _) = Create(RacingRenderer(dbName, i => i.ForRefund, _ => true), dbName: dbName);
+        var (_, order) = await InvoicedOrderAsync(db);
+        order.RefundedInOre = 12500;
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        var noteId = await svc.CreditOrderRefundsAsync(order.Id);
+
+        var note = await db.Invoices.SingleAsync(i => i.Id == noteId, TestContext.Current.CancellationToken);
+        Assert.Equal(new byte[] { 9 }, note.PdfData);
+        Assert.Null(note.EmailedAt);
+        email.Verify(e => e.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IReadOnlyList<EmailAttachment>?>()), Times.Never);
+
+        note.IssuedAt = DateTime.UtcNow.AddMinutes(-10);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        await svc.RetryMissingPdfsAsync(TestContext.Current.CancellationToken);
+
+        email.Verify(e => e.SendEmailAsync("buyer@example.com", It.Is<string>(t => t.Contains($"credit note #{noteId:D4}")), It.IsAny<string>(),
+            It.Is<IReadOnlyList<EmailAttachment>?>(a => a!.Single().Content.SequenceEqual(new byte[] { 9 }))), Times.Once);
+    }
+
     [Fact]
     public async Task RefundCredit_ShowsTheVatOfTheRefund()
     {
@@ -814,6 +855,32 @@ public class InvoiceServiceTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => svc.GenerateVatCorrectionsAsync());
         Assert.Empty(pages);
         Assert.Equal(1, await db.Invoices.CountAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task VatCorrection_PdfStoredByAnotherCaller_IsEmailedOnceByTheRetry()
+    {
+        var dbName = Guid.NewGuid().ToString();
+        var (svc, db, email, _) = Create(
+            RacingRenderer(dbName, i => i.CreditsInvoiceId != null && !i.ForRefund, h => h.Contains("CREDIT NOTE")), vat: RealVat, dbName: dbName);
+        var original = await OwedInvoiceAsync(db);
+        await TurnVatOnAsync(db);
+
+        Assert.Equal(1, await svc.GenerateVatCorrectionsAsync());
+
+        var credit = await db.Invoices.SingleAsync(i => i.CreditsInvoiceId == original.Id, TestContext.Current.CancellationToken);
+        Assert.Equal(new byte[] { 9 }, credit.PdfData);
+        email.Verify(e => e.SendEmailAsync(It.IsAny<string>(), It.Is<string>(t => t.Contains("replaces invoice")), It.IsAny<string>(),
+            It.IsAny<IReadOnlyList<EmailAttachment>?>()), Times.Never);
+
+        var stored = await db.Invoices.SingleAsync(i => i.Id == original.Id, TestContext.Current.CancellationToken);
+        Assert.Null(stored.VatCorrectionEmailedAt);
+        stored.VatCorrectedAt = DateTime.UtcNow.AddMinutes(-10);
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        await svc.RetryMissingPdfsAsync(TestContext.Current.CancellationToken);
+
+        email.Verify(e => e.SendEmailAsync("buyer@example.com", It.Is<string>(t => t.Contains("replaces invoice")), It.IsAny<string>(),
+            It.Is<IReadOnlyList<EmailAttachment>?>(a => a!.Count == 2 && a[0].Content.SequenceEqual(new byte[] { 9 }))), Times.Once);
     }
 
     [Fact]
