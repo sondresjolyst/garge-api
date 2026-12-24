@@ -111,9 +111,11 @@ public class AccountCleanupTests : ControllerTestBase
         var mine = db.Subscriptions.AsNoTracking().Where(s => s.UserId == user.Id).OrderBy(s => s.VippsAgreementId).ToList();
         Assert.Equal(2, mine.Count);
         Assert.All(mine, s => Assert.Equal((null, null, consentAt), (s.ConsentIp, s.BillingAddress, s.ConsentAcceptedAt)));
-        // The active one is stopped, and a charge can still be captured until its agreement is stopped in Vipps.
-        Assert.Equal(("agr-active", "First Last", "Storgata 1, 0155 Oslo"), (mine[0].VippsAgreementId, mine[0].BuyerName, mine[0].BuyerAddress));
-        Assert.Equal(("agr-stopped", null, null), (mine[1].VippsAgreementId, mine[1].BuyerName, mine[1].BuyerAddress));
+        // Both keep the buyer for a charge still to be captured: the active one until its agreement is stopped in Vipps,
+        // and the stopped one for the grace period.
+        Assert.Equal(("agr-active", "First Last", "Storgata 1, 0155 Oslo", null), (mine[0].VippsAgreementId, mine[0].BuyerName, mine[0].BuyerAddress, mine[0].BuyerKeptUntil));
+        Assert.Equal(("agr-stopped", "First Last", "Storgata 1, 0155 Oslo"), (mine[1].VippsAgreementId, mine[1].BuyerName, mine[1].BuyerAddress));
+        Assert.InRange(mine[1].BuyerKeptUntil!.Value, DateTime.UtcNow.AddDays(29), DateTime.UtcNow.AddDays(31));
         var others = db.Subscriptions.AsNoTracking().Single(s => s.UserId == "someone-else");
         Assert.Equal(("198.51.100.1", "Kirkegata 2, 0153 Oslo"), (others.ConsentIp, others.BillingAddress));
     }

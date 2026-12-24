@@ -16,7 +16,7 @@ public class InvoiceBuyerSnapshotMigrationTests
     private static readonly string? ConnectionString = Environment.GetEnvironmentVariable("GARGE_TEST_POSTGRES");
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private const string Before = "20261222223818_BackfillUserProfiles";
-    private const string Snapshot = "20261223231252_InvoiceBuyerSnapshot";
+    private const string Snapshot = "20261223234813_InvoiceBuyerSnapshot";
 
     [Fact]
     public async Task Up_KeepsTheBuyerOnEveryDocument_AndErasesWhatADeletionNowErasesForAccountsDeletedBefore()
@@ -44,7 +44,8 @@ public class InvoiceBuyerSnapshotMigrationTests
                 INSERT INTO "Subscriptions" ("Id", "UserId", "ProductId", "VippsAgreementId", "Status", "CreatedAt", "UpdatedAt", "ConsentAcceptedAt", "ConsentIp", "BillingAddress")
                 VALUES
                     (1, 'live', 1, 'agr-live', 1, now(), now(), '2026-03-01 10:00:00+00', '203.0.113.7', 'Live billing 1'),
-                    (2, 'gone', 1, 'agr-gone', 2, now(), now(), '2026-03-01 10:00:00+00', '198.51.100.9', 'Gone billing 2');
+                    (2, 'gone', 1, 'agr-gone', 2, now(), now(), '2026-03-01 10:00:00+00', '198.51.100.9', 'Gone billing 2'),
+                    (3, 'gone', 1, 'agr-gone-open', 1, now(), now(), '2026-03-01 10:00:00+00', '198.51.100.9', 'Gone billing 3');
                 INSERT INTO "Orders" ("Id", "UserId", "Status", "TotalInOre", "CreatedAt", "UpdatedAt", "ShippedAt", "ShippingAddress")
                 VALUES
                     (1, 'live', 1, 9900, now(), now(), now(), 'Live street 1'),
@@ -85,8 +86,17 @@ public class InvoiceBuyerSnapshotMigrationTests
             Assert.Equal(["1|Live street 1", "2|-", "3|-", "4|Gone street 4", "5|Gone street 5"], await RowsAsync(sql, """
                 SELECT "Id", COALESCE("ShippingAddress", '-') FROM "Orders" ORDER BY "Id";
                 """));
-            Assert.Equal(["1|203.0.113.7|Live billing 1|2026-03-01", "2|-|-|2026-03-01"], await RowsAsync(sql, """
-                SELECT "Id", COALESCE("ConsentIp", '-'), COALESCE("BillingAddress", '-'), to_char("ConsentAcceptedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+            // A deleted account's billing address is kept as the buyer's: for 30 days on an ended subscription, and while
+            // a charge can come on an open one.
+            Assert.Equal(
+            [
+                "1|203.0.113.7|Live billing 1|2026-03-01|-|-",
+                "2|-|-|2026-03-01|Gone billing 2|30 days",
+                "3|-|-|2026-03-01|Gone billing 3|-",
+            ], await RowsAsync(sql, """
+                SELECT "Id", COALESCE("ConsentIp", '-'), COALESCE("BillingAddress", '-'), to_char("ConsentAcceptedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD'),
+                    COALESCE("BuyerAddress", '-'),
+                    CASE WHEN "BuyerKeptUntil" IS NULL THEN '-' WHEN "BuyerKeptUntil" BETWEEN now() + interval '29 days' AND now() + interval '31 days' THEN '30 days' ELSE 'wrong' END
                 FROM "Subscriptions" ORDER BY "Id";
                 """));
             Assert.Equal(["live"], await RowsAsync(sql, """SELECT "UserId" FROM "PairingTokens";"""));

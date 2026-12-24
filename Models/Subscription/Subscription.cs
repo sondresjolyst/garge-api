@@ -72,6 +72,12 @@ namespace garge_api.Models.Subscription
         [MaxLength(500)]
         public string? BuyerAddress { get; set; }
 
+        /// <summary>
+        /// When <see cref="BuyerName"/> and <see cref="BuyerAddress"/> go, once no charge can come on the subscription of
+        /// a deleted account. Null while a charge can still come.
+        /// </summary>
+        public DateTime? BuyerKeptUntil { get; set; }
+
         public bool IsTest { get; set; }
 
         /// <summary>Failed charge attempts for the period due at <see cref="NextChargeDate"/>.</summary>

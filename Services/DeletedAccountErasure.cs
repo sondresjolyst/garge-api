@@ -29,8 +29,29 @@ namespace garge_api.Services
             || s.Status == SubscriptionStatus.Pending
             || s.AgreementStopRequestedAt != null;
 
+        /// <summary>
+        /// How long a subscription of a deleted account keeps the buyer after no charge can come any more, for a charge
+        /// made before the end whose capture is reported late.
+        /// </summary>
+        public static readonly TimeSpan BuyerGrace = TimeSpan.FromDays(30);
+
         private static readonly Func<Order, bool> IsFinishedCompiled = IsFinished.Compile();
         private static readonly Func<Subscription, bool> CanStillBeChargedCompiled = CanStillBeCharged.Compile();
+
+        /// <summary>
+        /// Takes the account for a new order or subscription. False when the account is deleted. Otherwise the account's
+        /// concurrency stamp changes, saved with the new row, so the database lets either the sale or a deletion running
+        /// at the same time through first. A sale saved first makes the deletion collide and try again, and the retry
+        /// erases the sale too. A deletion saved first makes the sale's save find the account changed.
+        /// </summary>
+        public static async Task<bool> TakeForSaleAsync(ApplicationDbContext db, string userId)
+        {
+            var user = await db.Users.FindAsync(userId);
+            if (user == null) return true;
+            if (user.IsDeleted) return false;
+            user.ConcurrencyStamp = Guid.NewGuid().ToString();
+            return true;
+        }
 
         /// <summary>True when an address for this order would bring back one the erasure cleared.</summary>
         public static Task<bool> AddressErasedAsync(ApplicationDbContext db, Order order, CancellationToken ct) =>
@@ -42,7 +63,7 @@ namespace garge_api.Services
         /// Erases what a deleting account leaves on its orders and subscriptions, before the account is scrubbed. A sale
         /// that can still be invoiced keeps the buyer's name and address for that invoice. The caller saves.
         /// </summary>
-        public static async Task EraseAsync(ApplicationDbContext db, User user, CancellationToken ct)
+        public static async Task EraseAsync(ApplicationDbContext db, User user, DateTime now, CancellationToken ct)
         {
             var name = $"{user.FirstName} {user.LastName}";
 
@@ -54,13 +75,13 @@ namespace garge_api.Services
                     order.BuyerName = name;
             }
 
+            // A subscription that has ended may still see a charge made before the end captured, so it keeps the buyer
+            // for the grace period as well.
             foreach (var sub in await db.Subscriptions.Where(s => s.UserId == user.Id).ToListAsync(ct))
             {
-                if (CanStillBeChargedCompiled(sub))
-                {
-                    sub.BuyerName = name;
-                    sub.BuyerAddress = sub.BillingAddress;
-                }
+                sub.BuyerName = name;
+                sub.BuyerAddress = sub.BillingAddress;
+                sub.BuyerKeptUntil = CanStillBeChargedCompiled(sub) ? null : now + BuyerGrace;
                 sub.BillingAddress = null;
                 sub.ConsentIp = null;
             }
@@ -68,10 +89,11 @@ namespace garge_api.Services
 
         /// <summary>
         /// Clears what deleted accounts still keep once no sale can come: the buyer and address of finished orders, and
-        /// the buyer of subscriptions no charge can come on. A billing address or consent IP written after the deletion
-        /// goes too. Returns how many rows changed.
+        /// the buyer of subscriptions no charge has been able to come on for <see cref="BuyerGrace"/>. A billing address
+        /// or consent IP written after the deletion goes too, with the address kept as the buyer's while a charge can
+        /// come. Returns how many rows changed.
         /// </summary>
-        public static async Task<int> SweepAsync(ApplicationDbContext db, CancellationToken ct)
+        public static async Task<int> SweepAsync(ApplicationDbContext db, DateTime now, CancellationToken ct)
         {
             var orders = await db.Orders
                 .Where(o => db.Users.Any(u => u.Id == o.UserId && u.IsDeleted))
@@ -86,26 +108,42 @@ namespace garge_api.Services
 
             var subscriptions = await db.Subscriptions
                 .Where(s => db.Users.Any(u => u.Id == s.UserId && u.IsDeleted))
-                .Where(s => s.BillingAddress != null || s.ConsentIp != null || s.BuyerName != null || s.BuyerAddress != null)
+                .Where(s => s.BillingAddress != null || s.ConsentIp != null || s.BuyerName != null || s.BuyerAddress != null
+                    || s.BuyerKeptUntil != null)
                 .ToListAsync(ct);
-            var changed = 0;
             foreach (var sub in subscriptions)
             {
-                var chargeable = CanStillBeChargedCompiled(sub);
-                if (sub.BillingAddress == null && sub.ConsentIp == null && chargeable) continue;
-                sub.BillingAddress = null;
-                sub.ConsentIp = null;
-                if (!chargeable)
+                bool keep;
+                if (CanStillBeChargedCompiled(sub))
+                {
+                    sub.BuyerKeptUntil = null;
+                    keep = true;
+                }
+                else
+                {
+                    // The grace runs from the first sweep that finds no charge can come, which is no earlier than the
+                    // end itself.
+                    sub.BuyerKeptUntil ??= now + BuyerGrace;
+                    keep = now < sub.BuyerKeptUntil;
+                }
+
+                if (keep)
+                {
+                    sub.BuyerAddress ??= sub.BillingAddress;
+                }
+                else
                 {
                     sub.BuyerName = null;
                     sub.BuyerAddress = null;
+                    sub.BuyerKeptUntil = null;
                 }
-                changed++;
+                sub.BillingAddress = null;
+                sub.ConsentIp = null;
             }
 
-            var total = orders.Count + changed;
-            if (total > 0) await db.SaveChangesAsync(ct);
-            return total;
+            var changed = db.ChangeTracker.Entries().Count(e => e.State == EntityState.Modified);
+            if (changed > 0) await db.SaveChangesAsync(ct);
+            return changed;
         }
     }
 }

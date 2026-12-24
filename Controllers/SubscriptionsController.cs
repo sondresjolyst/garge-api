@@ -270,8 +270,20 @@ namespace garge_api.Controllers
                 AgreementStopRequestedAt = DateTime.UtcNow
             };
 
+            if (!await DeletedAccountErasure.TakeForSaleAsync(_context, userId))
+                return AccountDeleted();
             _context.Subscriptions.Add(subscription);
-            await _context.SaveChangesAsync();
+            try
+            {
+                await _context.SaveChangesAsync();
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                // The account changed while this was saved, which a deletion at the same time does.
+                _context.ChangeTracker.Clear();
+                if (await _context.Users.AnyAsync(u => u.Id == userId && u.IsDeleted)) return AccountDeleted();
+                return Conflict("The account changed at the same time. Try again.");
+            }
 
             var redirectUrl = $"{_appOpts.FrontendBaseUrl}/profile/billing/return?subscriptionId={subscription.Id}";
             var idempotencyKey = $"sub-{subscription.Id}";
@@ -330,7 +342,7 @@ namespace garge_api.Controllers
                     subscription.AgreementStopRequestedAt = null;
                     await _context.SaveChangesAsync();
                 }
-                return StatusCode(StatusCodes.Status403Forbidden, new { code = "accountDeleted", message = "This account is deleted." });
+                return AccountDeleted();
             }
 
             _logger.LogInformation("Subscription {SubscriptionId} initiated for user {UserId}",
@@ -343,6 +355,9 @@ namespace garge_api.Controllers
                 VippsConfirmationUrl = vippsResponse.VippsConfirmationUrl
             });
         }
+
+        private ObjectResult AccountDeleted() =>
+            StatusCode(StatusCodes.Status403Forbidden, new { code = "accountDeleted", message = "This account is deleted." });
 
         // Saves the agreement id Vipps gave, trying once more if the database fails. False when it could not.
         private async Task<bool> SaveAgreementIdAsync(Subscription subscription)

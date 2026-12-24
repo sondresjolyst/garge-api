@@ -45,7 +45,7 @@ namespace garge_api.Services
                         .FreezeMissingDaysAsync(db, stoppingToken);
 
                     // An order or subscription of a deleted account loses its buyer and address once no sale can come.
-                    var cleared = await DeletedAccountErasure.SweepAsync(db, stoppingToken);
+                    var cleared = await DeletedAccountErasure.SweepAsync(db, DateTime.UtcNow, stoppingToken);
                     if (cleared > 0)
                         _logger.LogInformation("Cleared the personal data of {Count} order(s) and subscription(s) of deleted users", cleared);
 

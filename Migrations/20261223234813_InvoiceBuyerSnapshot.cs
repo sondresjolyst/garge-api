@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore.Migrations;
+using System;
 
 #nullable disable
 
@@ -9,7 +10,8 @@ namespace garge_api.Migrations;
 /// invoiced for. Fills in the buyer on every invoice and credit note from the accounts, orders and subscriptions as they
 /// are now. A deleted account's name and email were already replaced, so only its addresses are kept. Then the data the
 /// account deletion now erases goes for the accounts deleted before: pairing tokens, profiles, the consent IP and
-/// billing address of subscriptions, and the shipping address of finished orders. Down drops the columns and cannot
+/// billing address of subscriptions, and the shipping address of finished orders. A subscription's billing address is kept
+/// as the buyer's address first, for a charge that may still be captured. The name is already gone for those accounts. Down drops the columns and cannot
 /// bring the erased data back.
 /// </summary>
 public partial class InvoiceBuyerSnapshot : Migration
@@ -22,6 +24,12 @@ public partial class InvoiceBuyerSnapshot : Migration
             table: "Subscriptions",
             type: "character varying(500)",
             maxLength: 500,
+            nullable: true);
+
+        migrationBuilder.AddColumn<DateTime>(
+            name: "BuyerKeptUntil",
+            table: "Subscriptions",
+            type: "timestamp with time zone",
             nullable: true);
 
         migrationBuilder.AddColumn<string>(
@@ -61,7 +69,9 @@ public partial class InvoiceBuyerSnapshot : Migration
 
         // Raw SQL, since a data migration cannot use the DbContext. The backfill takes the account data as it is when the
         // migration runs, which for an invoice issued long ago may differ from what it showed. Order statuses are kept as
-        // literals so the migration does not change with the app code: 2 Failed, 3 Refunded, 5 Cancelled.
+        // literals so the migration does not change with the app code: 2 Failed, 3 Refunded, 5 Cancelled for orders, and
+        // 0 Pending, 1 Active for subscriptions. A subscription that has ended keeps the address for the same 30 days of
+        // grace the daily sweep gives.
         migrationBuilder.Sql("""
             UPDATE "Invoices" i
             SET "BuyerName" = CASE WHEN u."IsDeleted" THEN NULL ELSE u."FirstName" || ' ' || u."LastName" END,
@@ -98,6 +108,13 @@ public partial class InvoiceBuyerSnapshot : Migration
             WHERE u."Id" = p."Id" AND u."IsDeleted";
 
             UPDATE "Subscriptions" s
+            SET "BuyerAddress" = s."BillingAddress",
+                "BuyerKeptUntil" = CASE WHEN s."Status" IN (0, 1) OR s."AgreementStopRequestedAt" IS NOT NULL
+                    THEN NULL ELSE now() + interval '30 days' END
+            FROM "AspNetUsers" u
+            WHERE u."Id" = s."UserId" AND u."IsDeleted" AND s."BillingAddress" IS NOT NULL;
+
+            UPDATE "Subscriptions" s
             SET "ConsentIp" = NULL, "BillingAddress" = NULL
             FROM "AspNetUsers" u
             WHERE u."Id" = s."UserId" AND u."IsDeleted";
@@ -115,6 +132,10 @@ public partial class InvoiceBuyerSnapshot : Migration
     {
         migrationBuilder.DropColumn(
             name: "BuyerAddress",
+            table: "Subscriptions");
+
+        migrationBuilder.DropColumn(
+            name: "BuyerKeptUntil",
             table: "Subscriptions");
 
         migrationBuilder.DropColumn(

@@ -135,6 +135,8 @@ namespace garge_api.Controllers
             var shopItemIds = dto.Items.Select(i => i.ShopItemId).Distinct().ToList();
 
             await using var tx = await _context.Database.BeginTransactionAsync();
+            if (!await DeletedAccountErasure.TakeForSaleAsync(_context, userId))
+                return StatusCode(StatusCodes.Status403Forbidden, new { code = "accountDeleted", message = "This account is deleted." });
 
             var shopItems = await _context.ShopItems
                 .Where(i => shopItemIds.Contains(i.Id))
@@ -174,7 +176,19 @@ namespace garge_api.Controllers
                 IsTest = settings.VippsTestMode
             };
             _context.Orders.Add(order);
-            await _context.SaveChangesAsync();
+            try
+            {
+                await _context.SaveChangesAsync();
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                // The account changed while this was saved, which a deletion at the same time does.
+                await tx.RollbackAsync();
+                _context.ChangeTracker.Clear();
+                if (await _context.Users.AnyAsync(u => u.Id == userId && u.IsDeleted))
+                    return StatusCode(StatusCodes.Status403Forbidden, new { code = "accountDeleted", message = "This account is deleted." });
+                return Conflict("The account changed at the same time. Try again.");
+            }
 
             var orderItems = dto.Items.Select(line => new OrderItem
             {

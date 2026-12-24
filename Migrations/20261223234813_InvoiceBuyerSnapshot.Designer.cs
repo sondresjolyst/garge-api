@@ -12,7 +12,7 @@ using garge_api.Models;
 namespace garge_api.Migrations;
 
 [DbContext(typeof(ApplicationDbContext))]
-[Migration("20261223231252_InvoiceBuyerSnapshot")]
+[Migration("20261223234813_InvoiceBuyerSnapshot")]
 partial class InvoiceBuyerSnapshot
 {
     /// <inheritdoc />
@@ -2157,6 +2157,9 @@ partial class InvoiceBuyerSnapshot
                 b.Property<string>("BuyerAddress")
                     .HasMaxLength(500)
                     .HasColumnType("character varying(500)");
+
+                b.Property<DateTime?>("BuyerKeptUntil")
+                    .HasColumnType("timestamp with time zone");
 
                 b.Property<string>("BuyerName")
                     .HasMaxLength(101)

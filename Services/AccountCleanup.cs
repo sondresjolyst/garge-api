@@ -68,7 +68,7 @@ namespace garge_api.Services
 
             // The invoices keep the buyer as it was when they were issued, so the addresses and the consent IP go. The
             // time of the consent stays. A sale that can still be invoiced keeps the buyer for that invoice.
-            await DeletedAccountErasure.EraseAsync(db, user, cancellationToken);
+            await DeletedAccountErasure.EraseAsync(db, user, now, cancellationToken);
         }
     }
 

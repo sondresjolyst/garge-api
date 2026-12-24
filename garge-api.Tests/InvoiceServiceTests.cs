@@ -1046,7 +1046,7 @@ public class InvoiceServiceTests
     private static async Task DeleteAccountAsync(ApplicationDbContext db, string userId)
     {
         var user = await db.Users.SingleAsync(u => u.Id == userId, TestContext.Current.CancellationToken);
-        await DeletedAccountErasure.EraseAsync(db, user, TestContext.Current.CancellationToken);
+        await DeletedAccountErasure.EraseAsync(db, user, DateTime.UtcNow, TestContext.Current.CancellationToken);
         (user.FirstName, user.LastName, user.Email, user.IsDeleted) = ("Deleted", "User", $"deleted-{userId}@deleted.invalid", true);
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
     }
@@ -1188,7 +1188,7 @@ public class InvoiceServiceTests
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         await svc.GenerateAndStoreAsync(order.Id);
-        await DeletedAccountErasure.SweepAsync(db, TestContext.Current.CancellationToken);
+        await DeletedAccountErasure.SweepAsync(db, DateTime.UtcNow, TestContext.Current.CancellationToken);
 
         var invoice = await db.Invoices.AsNoTracking().SingleAsync(TestContext.Current.CancellationToken);
         Assert.Equal(("Sondre Sjølyst", null, BuyerAddress), (invoice.BuyerName, invoice.BuyerEmail, invoice.BuyerAddress));
