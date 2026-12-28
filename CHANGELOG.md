@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.28.0](https://github.com/sondresjolyst/garge-api/compare/v2.27.0...v2.28.0) (2026-12-28)
+
+
+### Features
+
+* **settings:** store the company country ([#638](https://github.com/sondresjolyst/garge-api/issues/638)) ([78ad161](https://github.com/sondresjolyst/garge-api/commit/78ad16100e3694fd76613b8719cdea3b0671b023))
+
+
+### Dependencies
+
+* **docker:** update mcr.microsoft.com/dotnet/aspnet from 5cc5fe8 to 7307feb ([e569e57](https://github.com/sondresjolyst/garge-api/commit/e569e570ef5ef40f22e7c61271ff75c7dda4a180))
+* **docker:** update mcr.microsoft.com/dotnet/sdk from 2a66030 to d50f6bd ([e569e57](https://github.com/sondresjolyst/garge-api/commit/e569e570ef5ef40f22e7c61271ff75c7dda4a180))
+* **nuget:** update Mapster from 10.0.14 to 10.0.15 ([d5e9429](https://github.com/sondresjolyst/garge-api/commit/d5e9429d1b417477a1e47cc936ddec6755bbc1ec))
+* **nuget:** update Mapster.DependencyInjection from 10.0.14 to 10.0.15 ([d5e9429](https://github.com/sondresjolyst/garge-api/commit/d5e9429d1b417477a1e47cc936ddec6755bbc1ec))
+* **nuget:** update SjolystInnovation.AppKit.SiteSettings from 2.1.0 to 2.2.0 ([e94196f](https://github.com/sondresjolyst/garge-api/commit/e94196f10fe7baf4b9989eb62f5cb5ed25d6bc2d))
+
 ## [2.27.0](https://github.com/sondresjolyst/garge-api/compare/v2.26.1...v2.27.0) (2026-12-24)
 
 
