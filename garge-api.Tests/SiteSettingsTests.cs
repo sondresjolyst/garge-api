@@ -45,6 +45,14 @@ public class SiteSettingsTests
     }
 
     [Fact]
+    public void FormattedAddress_EndsWithTheCountryWhenSet()
+    {
+        var s = new AppSettings { AddressCountry = "Norway" };
+
+        Assert.Equal("Mårvegen 21a, 4347 Lye, Norway", s.FormattedAddress);
+    }
+
+    [Fact]
     public void VatRegistered_IsVatEnabled()
     {
         var s = new AppSettings();
@@ -208,6 +216,23 @@ public class SiteSettingsTests
         Assert.Equal("Sjølyst Innovation AS", company.GetProperty("legalName").GetString());
         Assert.Equal("938 517 789", company.GetProperty("orgNumber").GetString());
         Assert.False(company.TryGetProperty("contactRecipientEmail", out _));
+    }
+
+    [Fact]
+    public async Task PutSettings_StoresTheCountryAndGetShowsIt()
+    {
+        await using var app = await HookApp.StartAsync();
+        await app.SeedAsync(new AppSettings());
+
+        var response = await app.PutSettingsAsync(Body(vatRegistered: false) with { AddressCountry = "Norway" });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("Norway", (await app.RowAsync()).AddressCountry);
+        var get = await app.SendAsync(HttpMethod.Get, "/api/settings");
+        var settings = await get.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        Assert.Equal("Norway", settings.GetProperty("addressCountry").GetString());
+        var company = await app.Client.GetFromJsonAsync<JsonElement>("/api/company", TestContext.Current.CancellationToken);
+        Assert.Equal("Mårvegen 21a, 4347 Lye, Norway", company.GetProperty("address").GetString());
     }
 
     [Fact]
