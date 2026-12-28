@@ -64,10 +64,12 @@ namespace garge_api.Models.Admin
         public string AddressLocality { get; set; } = "Lye";
         [MaxLength(100)]
         public string AddressRegion { get; set; } = "";
+        [MaxLength(100)]
+        public string AddressCountry { get; set; } = "";
 
         /// <summary>The address as one line, as emails and invoices show it. Derived, never stored.</summary>
         [NotMapped]
-        public string FormattedAddress => PostalAddress.Format(StreetAddress, PostalCode, AddressLocality);
+        public string FormattedAddress => PostalAddress.Format(StreetAddress, PostalCode, AddressLocality, AddressCountry);
 
         [MaxLength(200)]
         public string PublicEmail { get; set; } = "sondresjoelyst@gmail.com";

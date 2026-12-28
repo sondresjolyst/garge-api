@@ -16,7 +16,7 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261224124747_ShopWorkInBackground";
+    public override string LastMigrationId => "20261228104609_AddCompanyCountry";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -607,6 +607,11 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                 b.Property<int>("Id")
                     .HasColumnType("integer");
 
+                b.Property<string>("AddressCountry")
+                    .IsRequired()
+                    .HasMaxLength(100)
+                    .HasColumnType("character varying(100)");
+
                 b.Property<string>("AddressLocality")
                     .IsRequired()
                     .HasMaxLength(100)
@@ -730,6 +735,7 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                     new
                     {
                         Id = 1,
+                        AddressCountry = "",
                         AddressLocality = "Lye",
                         AddressRegion = "",
                         CompanyLegalName = "Sjølyst Innovation AS",
