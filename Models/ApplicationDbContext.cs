@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Migrations;
 using SjolystInnovation.AppKit.Auth;
+using SjolystInnovation.AppKit.Consent;
 using SjolystInnovation.AppKit.SiteSettings;
 
 namespace garge_api.Models
@@ -94,6 +95,7 @@ namespace garge_api.Models
             modelBuilder.AddAppKitRefreshTokens<User>();
             modelBuilder.AddAppKitAccountConsents<User>();
             modelBuilder.AddAppKitLegalPages();
+            modelBuilder.AddAppKitConsent();
 
             modelBuilder.Entity<UserProfile>()
                 .HasOne(up => up.User)

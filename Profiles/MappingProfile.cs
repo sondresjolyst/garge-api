@@ -25,6 +25,11 @@ public class MappingProfile : IRegister
         config.NewConfig<AppSettings, AppSettingsDto>();
         config.NewConfig<UpdateAppSettingsDto, AppSettings>()
             .IgnoreNullValues(true);
+        config.NewConfig<AppSettings, MarketingSettingsDto>();
+        config.NewConfig<UpdateMarketingSettingsDto, AppSettings>()
+            .Map(d => d.MetaPixelId, s => MarketingIds.Normalize(s.MetaPixelId))
+            .Map(d => d.TikTokPixelId, s => MarketingIds.Normalize(s.TikTokPixelId))
+            .Map(d => d.GoogleAnalyticsId, s => MarketingIds.Normalize(s.GoogleAnalyticsId));
 
         // Electricity mappings
         config.NewConfig<PriceResponse, PriceResponseDto>();

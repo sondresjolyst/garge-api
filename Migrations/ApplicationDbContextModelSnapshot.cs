@@ -16,7 +16,7 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261228104609_AddCompanyCountry";
+    public override string LastMigrationId => "20261231121333_AddConsentLogAndMarketingIds";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -332,6 +332,49 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("SignUpMailLogs");
             });
 
+        modelBuilder.Entity("SjolystInnovation.AppKit.Consent.ConsentRecord", b =>
+            {
+                var id = b.Property<long>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("bigint");
+
+                NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(id);
+
+                b.Property<Guid>("ConsentId")
+                    .HasColumnType("uuid");
+
+                b.Property<DateTime>("DecidedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<bool>("Marketing")
+                    .HasColumnType("boolean");
+
+                b.Property<string>("NoticeVersion")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .HasColumnType("character varying(64)");
+
+                b.Property<int>("SchemaVersion")
+                    .HasColumnType("integer");
+
+                b.Property<string>("Source")
+                    .IsRequired()
+                    .HasMaxLength(32)
+                    .HasColumnType("character varying(32)");
+
+                b.Property<string>("UserId")
+                    .HasMaxLength(450)
+                    .HasColumnType("character varying(450)");
+
+                b.HasKey("Id");
+
+                b.HasIndex("DecidedAt");
+
+                b.HasIndex("ConsentId", "DecidedAt");
+
+                b.ToTable("ConsentRecords");
+            });
+
         modelBuilder.Entity("SjolystInnovation.AppKit.SiteSettings.LegalPage", b =>
             {
                 var id = b.Property<int>("Id")
@@ -637,8 +680,9 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                     .HasMaxLength(200)
                     .HasColumnType("character varying(200)");
 
-                b.Property<bool>("CookieBannerEnabled")
-                    .HasColumnType("boolean");
+                b.Property<string>("GoogleAnalyticsId")
+                    .HasMaxLength(22)
+                    .HasColumnType("character varying(22)");
 
                 b.Property<string>("IconContentType")
                     .HasMaxLength(50)
@@ -653,6 +697,10 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<string>("LogoData")
                     .HasColumnType("text");
+
+                b.Property<string>("MetaPixelId")
+                    .HasMaxLength(20)
+                    .HasColumnType("character varying(20)");
 
                 b.Property<string>("OrgNumber")
                     .IsRequired()
@@ -681,6 +729,10 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                     .IsRequired()
                     .HasMaxLength(200)
                     .HasColumnType("character varying(200)");
+
+                b.Property<string>("TikTokPixelId")
+                    .HasMaxLength(32)
+                    .HasColumnType("character varying(32)");
 
                 b.Property<DateTime?>("VatCrossedAt")
                     .HasColumnType("timestamp with time zone");
@@ -741,7 +793,6 @@ partial class ApplicationDbContextModelSnapshot : ModelSnapshot
                         CompanyLegalName = "Sjølyst Innovation AS",
                         CompanyName = "Garge",
                         ContactRecipientEmail = "sondresjoelyst@gmail.com",
-                        CookieBannerEnabled = true,
                         OrgNumber = "938 517 789",
                         PostalCode = "4347",
                         PublicEmail = "sondresjoelyst@gmail.com",

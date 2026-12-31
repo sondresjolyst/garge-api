@@ -16,6 +16,7 @@ using SjolystInnovation.AppKit.Email;
 using SjolystInnovation.AppKit.AdminStats;
 using SjolystInnovation.AppKit.Pdf;
 using SjolystInnovation.AppKit.SiteSettings;
+using SjolystInnovation.AppKit.Consent;
 using Microsoft.AspNetCore.ResponseCompression;
 using System.IO.Compression;
 using garge_api.Authorization;
@@ -66,6 +67,7 @@ namespace garge_api
                 options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
 
             builder.Services.AddAppKitIdentity<User, ApplicationDbContext>();
+            builder.Services.AddAppKitConsent<ApplicationDbContext>();
 
             builder.Services.AddControllers()
                 .AddJsonOptions(options =>
@@ -307,6 +309,7 @@ namespace garge_api
             app.MapGargeVippsWebhooks();
             app.MapAppKitSiteSettings<ApplicationDbContext, AppSettings>("/api", SiteSettingsHooks.Configure);
             app.MapAppKitLegalPages<ApplicationDbContext>(configure: LegalSeedText.Configure);
+            app.MapAppKitConsent<ApplicationDbContext>(ConsentEndpoint.Prefix, ConsentEndpoint.Configure);
             app.MapAppKitEmailStats(EmailStatsEndpoint.Path, EmailStatsEndpoint.Configure);
             app.MapAppKitDailyStats<ApplicationDbContext, DailyStatSnapshot>(StatsHistoryEndpoint.Prefix, StatsHistoryEndpoint.Configure);
             app.MapAppKitAuth<User, ApplicationDbContext>(configure: o => o.IsActive = u => !u.IsDeleted);

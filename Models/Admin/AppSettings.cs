@@ -7,7 +7,6 @@ namespace garge_api.Models.Admin
     public class AppSettings : ICompanySettings, IBrandingSettings
     {
         public int Id { get; set; } = 1;
-        public bool CookieBannerEnabled { get; set; } = true;
         public bool VatEnabled { get; set; } = false;
 
         /// <summary>
@@ -86,6 +85,18 @@ namespace garge_api.Models.Admin
         public string? IconContentType { get; set; }
 
         public bool VippsTestMode { get; set; }
+
+        /// <summary>The Meta Pixel ID. Null while the Pixel is off.</summary>
+        [MaxLength(MarketingIds.MetaPixelIdMaxLength)]
+        public string? MetaPixelId { get; set; }
+
+        /// <summary>The TikTok Pixel ID. Null while the Pixel is off.</summary>
+        [MaxLength(MarketingIds.TikTokPixelIdMaxLength)]
+        public string? TikTokPixelId { get; set; }
+
+        /// <summary>The Google Analytics 4 measurement ID. Null while Google Analytics is off.</summary>
+        [MaxLength(MarketingIds.GoogleAnalyticsIdMaxLength)]
+        public string? GoogleAnalyticsId { get; set; }
 
         /// <summary>The highest VAT threshold warning sent to the admins: 0, 80, 90, or 100 once passed.</summary>
         public int VatThresholdWarnedPercent { get; set; }
