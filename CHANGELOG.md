@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.29.0](https://github.com/sondresjolyst/garge-api/compare/v2.28.0...v2.29.0) (2026-12-31)
+
+
+### Features
+
+* **consent:** log cookie consent choices and store marketing tool ids ([#639](https://github.com/sondresjolyst/garge-api/issues/639)) ([28bd05e](https://github.com/sondresjolyst/garge-api/commit/28bd05e3cbd6149aae42f331b1849a927bff9cc1))
+
 ## [2.28.0](https://github.com/sondresjolyst/garge-api/compare/v2.27.0...v2.28.0) (2026-12-28)
 
 
