@@ -6,7 +6,6 @@ namespace garge_api.Dtos.Admin
     /// </summary>
     public class AppSettingsDto
     {
-        public bool CookieBannerEnabled { get; set; }
         public bool VatEnabled { get; set; }
         public DateTime? VatRegisteredFrom { get; set; }
         public bool VippsTestMode { get; set; }

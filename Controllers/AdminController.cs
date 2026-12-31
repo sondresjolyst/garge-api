@@ -330,7 +330,7 @@ namespace garge_api.Controllers
             await _context.SaveChangesAsync();
             _settingsCache?.Invalidate();
 
-            _logger.LogInformation("AppSettings updated: {@LogData}", new { dto.CookieBannerEnabled, CallerUserId = User.GetUserId() });
+            _logger.LogInformation("AppSettings updated: {@LogData}", new { dto.VatEnabled, dto.VatRegisteredFrom, dto.VippsTestMode, CallerUserId = User.GetUserId() });
             return Ok(_mapper.Map<AppSettingsDto>(settings));
         }
     }

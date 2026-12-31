@@ -22,13 +22,13 @@ public class AdminControllerTests : ControllerTestBase
     private AdminController CreateAdminController(ApplicationDbContext db, bool isAdmin = true)
     {
         MockMapper.Setup(m => m.Map<AppSettingsDto>(It.IsAny<AppSettings>()))
-            .Returns((AppSettings s) => new AppSettingsDto { CookieBannerEnabled = s.CookieBannerEnabled });
+            .Returns((AppSettings s) => new AppSettingsDto { VippsTestMode = s.VippsTestMode });
 
         MockMapper.Setup(m => m.Map<UpdateAppSettingsDto, AppSettings>(
                 It.IsAny<UpdateAppSettingsDto>(), It.IsAny<AppSettings>()))
             .Returns<UpdateAppSettingsDto, AppSettings>((src, dst) =>
             {
-                if (src.CookieBannerEnabled.HasValue) dst.CookieBannerEnabled = src.CookieBannerEnabled.Value;
+                if (src.VippsTestMode.HasValue) dst.VippsTestMode = src.VippsTestMode.Value;
                 if (src.VatEnabled.HasValue) dst.VatEnabled = src.VatEnabled.Value;
                 return dst;
             });
@@ -89,21 +89,21 @@ public class AdminControllerTests : ControllerTestBase
 
         var ok = Assert.IsType<OkObjectResult>(result);
         var dto = Assert.IsType<AppSettingsDto>(ok.Value);
-        Assert.True(dto.CookieBannerEnabled);
+        Assert.False(dto.VippsTestMode);
     }
 
     [Fact]
     public async Task GetAppSettings_RowExists_ReturnsStoredValue()
     {
         var db = CreateDbContext();
-        db.AppSettings.Add(new AppSettings { Id = 1, CookieBannerEnabled = false });
+        db.AppSettings.Add(new AppSettings { Id = 1, VippsTestMode = true });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         var result = await CreateAdminController(db).GetAppSettings();
 
         var ok = Assert.IsType<OkObjectResult>(result);
         var dto = Assert.IsType<AppSettingsDto>(ok.Value);
-        Assert.False(dto.CookieBannerEnabled);
+        Assert.True(dto.VippsTestMode);
     }
 
     [Fact]
@@ -153,7 +153,7 @@ public class AdminControllerTests : ControllerTestBase
         db.AppSettings.Add(new AppSettings { Id = 1, VatEnabled = true, VatRegisteredFrom = registered });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
-        await CreateAdminController(db).UpdateAppSettings(new UpdateAppSettingsDto { VatEnabled = true, CookieBannerEnabled = false });
+        await CreateAdminController(db).UpdateAppSettings(new UpdateAppSettingsDto { VatEnabled = true, VippsTestMode = true });
 
         Assert.Equal(registered, (await db.AppSettings.SingleAsync(TestContext.Current.CancellationToken)).VatRegisteredFrom);
     }
@@ -178,11 +178,11 @@ public class AdminControllerTests : ControllerTestBase
         var db = CreateDbContext();
 
         var result = await CreateAdminController(db).UpdateAppSettings(
-            new UpdateAppSettingsDto { CookieBannerEnabled = false });
+            new UpdateAppSettingsDto { VippsTestMode = true });
 
         var ok = Assert.IsType<OkObjectResult>(result);
         var returned = Assert.IsType<AppSettingsDto>(ok.Value);
-        Assert.False(returned.CookieBannerEnabled);
+        Assert.True(returned.VippsTestMode);
         Assert.Equal(1, await db.AppSettings.CountAsync(TestContext.Current.CancellationToken));
     }
 
@@ -190,14 +190,14 @@ public class AdminControllerTests : ControllerTestBase
     public async Task UpdateAppSettings_ExistingRow_UpdatesInPlaceWithoutDuplicate()
     {
         var db = CreateDbContext();
-        db.AppSettings.Add(new AppSettings { Id = 1, CookieBannerEnabled = true });
+        db.AppSettings.Add(new AppSettings { Id = 1, VippsTestMode = false });
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         await CreateAdminController(db).UpdateAppSettings(
-            new UpdateAppSettingsDto { CookieBannerEnabled = false });
+            new UpdateAppSettingsDto { VippsTestMode = true });
 
         var settings = await db.AppSettings.FindAsync([1], TestContext.Current.CancellationToken);
-        Assert.False(settings!.CookieBannerEnabled);
+        Assert.True(settings!.VippsTestMode);
         Assert.Equal(1, await db.AppSettings.CountAsync(TestContext.Current.CancellationToken));
     }
 
@@ -208,7 +208,6 @@ public class AdminControllerTests : ControllerTestBase
         db.AppSettings.Add(new AppSettings
         {
             Id = 1,
-            CookieBannerEnabled = true,
             CompanyName = "Garge AS",
             OrgNumber = "934 531 035",
             PublicEmail = "hello@garge.no",
@@ -221,17 +220,16 @@ public class AdminControllerTests : ControllerTestBase
                 It.IsAny<UpdateAppSettingsDto>(), It.IsAny<AppSettings>()))
             .Returns<UpdateAppSettingsDto, AppSettings>((src, dst) =>
             {
-                if (src.CookieBannerEnabled.HasValue) dst.CookieBannerEnabled = src.CookieBannerEnabled.Value;
                 if (src.VatEnabled.HasValue) dst.VatEnabled = src.VatEnabled.Value;
                 if (src.VippsTestMode.HasValue) dst.VippsTestMode = src.VippsTestMode.Value;
                 return dst;
             });
 
         await CreateAdminController(db).UpdateAppSettings(
-            new UpdateAppSettingsDto { CookieBannerEnabled = false });
+            new UpdateAppSettingsDto { VippsTestMode = true });
 
         var settings = await db.AppSettings.FindAsync([1], TestContext.Current.CancellationToken);
-        Assert.False(settings!.CookieBannerEnabled);
+        Assert.True(settings!.VippsTestMode);
         Assert.Equal("Garge AS", settings.CompanyName);
         Assert.Equal("934 531 035", settings.OrgNumber);
         Assert.Equal("hello@garge.no", settings.PublicEmail);
