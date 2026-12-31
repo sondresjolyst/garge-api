@@ -7,7 +7,6 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using SjolystInnovation.AppKit.Auth;
-using SjolystInnovation.AppKit.Consent;
 
 namespace garge_api.Services
 {
@@ -53,9 +52,6 @@ namespace garge_api.Services
             db.Groups.RemoveRange(db.Groups.Where(g => g.UserId == userId));
             db.PairingTokens.RemoveRange(db.PairingTokens.Where(t => t.UserId == userId));
             db.UserProfiles.RemoveRange(db.UserProfiles.Where(p => p.Id == userId));
-            // The cookie choices stay in the consent log as evidence. Only their link to the account goes.
-            foreach (var choice in await db.Set<ConsentRecord>().Where(r => r.UserId == userId).ToListAsync(cancellationToken))
-                db.Entry(choice).Property(r => r.UserId).CurrentValue = null;
 
             foreach (var sid in sensorIds) ownership.InvalidateSensor(sid);
             foreach (var sid in switchIds) ownership.InvalidateSwitch(sid);
