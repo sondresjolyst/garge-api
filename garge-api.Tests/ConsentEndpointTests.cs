@@ -10,11 +10,13 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SjolystInnovation.AppKit.Consent;
+using SjolystInnovation.AppKit.Hosting;
 using Xunit;
 
 namespace garge_api.Tests;
@@ -79,6 +81,18 @@ public class ConsentEndpointTests
         Assert.Equal(expected, response.StatusCode);
     }
 
+    [Fact]
+    public async Task Post_IsLimitedByTheRuleInAppsettings()
+    {
+        await using var app = await ConsentApp.StartAsync(withAppsettingsRateLimiting: true);
+
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 11; i++)
+            statuses.Add((await app.SendAsync(HttpMethod.Post, "/api/consent", null, JsonContent.Create(Choice(marketing: true)))).StatusCode);
+
+        Assert.Equal([.. Enumerable.Repeat(HttpStatusCode.NoContent, 10), HttpStatusCode.TooManyRequests], statuses);
+    }
+
     /// <summary>Signs a request in with the roles in <c>X-Test-Roles</c>.</summary>
     private sealed class TestAuthHandler(IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder)
         : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
@@ -100,9 +114,13 @@ public class ConsentEndpointTests
         private IHost _host = default!;
         private HttpClient _client = default!;
 
-        public static async Task<ConsentApp> StartAsync()
+        public static async Task<ConsentApp> StartAsync(bool withAppsettingsRateLimiting = false)
         {
             var app = new ConsentApp();
+            var appsettings = new ConfigurationBuilder()
+                .SetBasePath(AppContext.BaseDirectory)
+                .AddJsonFile("appsettings.json", optional: false)
+                .Build();
             app._host = new HostBuilder()
                 .ConfigureWebHost(web => web
                     .UseTestServer()
@@ -118,12 +136,21 @@ public class ConsentEndpointTests
                         });
                         s.AddRouting();
                         s.AddProblemDetails();
+                        if (withAppsettingsRateLimiting)
+                            s.AddAppKitRateLimiting(appsettings.GetSection("RateLimiting"));
                     })
                     .Configure(web =>
                     {
+                        web.Use((http, next) =>
+                        {
+                            http.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.9");
+                            return next(http);
+                        });
                         web.UseRouting();
                         web.UseAuthentication();
                         web.UseAuthorization();
+                        if (withAppsettingsRateLimiting)
+                            web.UseAppKitRateLimiting();
                         web.UseEndpoints(e => e.MapAppKitConsent<ApplicationDbContext>(ConsentEndpoint.Prefix, ConsentEndpoint.Configure));
                     }))
                 .Build();
