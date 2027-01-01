@@ -79,7 +79,7 @@ jobs:
     name: Update Chart
     needs: [release-please, deploy-prod, get-tag]
     if: ${{ always() && needs.get-tag.result == 'success' && needs.deploy-prod.result == 'success' }}
-    uses: sondresjolyst/garge/.github/workflows/update-chart.yml@main
+    uses: sondresjolyst/garge/.github/workflows/update-chart.yml@7f48d943bf8cfdb62418569428d2a96b9a386eaa # main
     permissions:
       contents: read
     secrets:
