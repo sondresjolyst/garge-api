@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.29.2](https://github.com/sondresjolyst/garge-api/compare/v2.29.1...v2.29.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **jobs:** run charge, price change, sensor and battery jobs on one instance at a time ([#649](https://github.com/sondresjolyst/garge-api/issues/649)) ([45df87f](https://github.com/sondresjolyst/garge-api/commit/45df87f06e9a3022ce0dcfe5fe85d5d2d009bc80))
+* **seed:** create triggers and role permissions under an advisory lock ([#646](https://github.com/sondresjolyst/garge-api/issues/646)) ([05030c3](https://github.com/sondresjolyst/garge-api/commit/05030c3a2f2161a86f8d097b29b5c3fa3ff182db))
+* **subscriptions:** tell the admins about a charge once across restarts ([#648](https://github.com/sondresjolyst/garge-api/issues/648)) ([0af4812](https://github.com/sondresjolyst/garge-api/commit/0af4812ff615b006f479ce27dfe29167dcc95636))
+
 ## [2.29.1](https://github.com/sondresjolyst/garge-api/compare/v2.29.0...v2.29.1) (2027-01-01)
 
 
