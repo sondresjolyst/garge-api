@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.29.1](https://github.com/sondresjolyst/garge-api/compare/v2.29.0...v2.29.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **deps:** update appkit hosting to 2.0.2 ([#642](https://github.com/sondresjolyst/garge-api/issues/642)) ([2593cdb](https://github.com/sondresjolyst/garge-api/commit/2593cdb4d2599ab6965e087fb0b02c15c7bd79e9))
+
 ## [2.29.0](https://github.com/sondresjolyst/garge-api/compare/v2.28.0...v2.29.0) (2026-12-31)
 
 
