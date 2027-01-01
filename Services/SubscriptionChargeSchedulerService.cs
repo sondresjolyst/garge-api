@@ -1,5 +1,6 @@
 using garge_api.Helpers;
 using garge_api.Models;
+using garge_api.Models.Admin;
 using garge_api.Models.Subscription;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -18,9 +19,6 @@ namespace garge_api.Services
         // The retryDays sent with each charge: the default of VippsCreateChargeRequest.RetryDays in
         // SjolystInnovation.AppKit.Vipps, which VippsService leaves as it is. The library has no public constant for it.
         private const int ChargeRetryDays = 5;
-        // The alerts the admins got, by kind and charge key or subscription, so a failure that keeps coming back is
-        // reported once. Sweeps run one at a time.
-        private readonly HashSet<string> _alertedKeys = [];
 
         public SubscriptionChargeSchedulerService(
             IServiceScopeFactory scopeFactory,
@@ -242,15 +240,30 @@ namespace garge_api.Services
             }
         }
 
-        // Sends the alert unless one with this key already reached an admin. One that reached nobody is sent again.
+        // Sends the alert unless one with this key already reached an admin. One that reached nobody is sent again. The
+        // key is saved as a sent admin alert, so a failure that keeps coming back is reported once, also after a restart.
         private async Task AlertOnceAsync(ISecurityNotifier notifier, ApplicationDbContext db, string alertKey,
             string title, string message, string tag, int subscriptionId, CancellationToken ct)
         {
-            if (_alertedKeys.Contains(alertKey)) return;
+            var key = $"charge-alert:{alertKey}";
             try
             {
+                if (await db.AdminAlerts.AnyAsync(a => a.Key == key, ct)) return;
                 if (await notifier.NotifyAdminsAsync(db, title, message, tag, ct))
-                    _alertedKeys.Add(alertKey);
+                {
+                    var now = DateTime.UtcNow;
+                    var sent = db.AdminAlerts.Add(new AdminAlert { Key = key, Title = title, Message = message, Attempts = 1, AttemptedAt = now, SentAt = now });
+                    try
+                    {
+                        // Saved even while the instance stops, so the next one does not send it again.
+                        await db.SaveChangesAsync(CancellationToken.None);
+                    }
+                    catch
+                    {
+                        sent.State = EntityState.Detached;
+                        throw;
+                    }
+                }
                 else
                     _logger.LogError("ChargeScheduler: the alert for subscription {SubId} reached no admin", subscriptionId);
             }
