@@ -250,32 +250,9 @@ namespace garge_api
                     o.CommandTimeout = TimeSpan.FromMinutes(15);
                 });
 
-                context.EnsureTriggers();
-
                 await app.Services.SeedAppKitRolesAsync(RoleNames.AllRoles);
                 await app.Services.SeedAppKitLegalPagesAsync<ApplicationDbContext>(LegalSeedText.All);
-
-                foreach (var rolePermission in RoleNames.RolePermissions)
-                {
-                    var roleName = rolePermission.Key;
-                    var permissions = rolePermission.Value;
-
-                    foreach (var permission in permissions)
-                    {
-                        var rolePermissionEntry = new RolePermission
-                        {
-                            RoleName = roleName,
-                            Permission = permission
-                        };
-
-                        if (!context.RolePermissions.Any(rp => rp.RoleName == roleName && rp.Permission == permission))
-                        {
-                            context.RolePermissions.Add(rolePermissionEntry);
-                        }
-                    }
-                }
-
-                await context.SaveChangesAsync();
+                await StartupSeed.RunAsync(context);
 
                 if (app.Environment.IsDevelopment())
                 {
