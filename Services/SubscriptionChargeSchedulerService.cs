@@ -244,7 +244,8 @@ namespace garge_api.Services
                     var sent = db.AdminAlerts.Add(new AdminAlert { Key = key, Title = title, Message = message, Attempts = 1, AttemptedAt = now, SentAt = now });
                     try
                     {
-                        await db.SaveChangesAsync(ct);
+                        // Saved even while the instance stops, so the next one does not send it again.
+                        await db.SaveChangesAsync(CancellationToken.None);
                     }
                     catch
                     {
