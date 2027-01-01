@@ -20,7 +20,8 @@ namespace garge_api.Services
             while (!stoppingToken.IsCancellationRequested)
             {
                 try { await RunTickAsync(tick, stoppingToken); }
-                catch (Exception ex) when (!stoppingToken.IsCancellationRequested) { logger.LogError(ex, "SensorOfflineCheckService lock error"); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+                catch (Exception ex) { logger.LogError(ex, "Sensor checks failed"); }
                 tick++;
 
                 try { await Task.Delay(Tick, stoppingToken); }

@@ -41,7 +41,10 @@ namespace garge_api.Helpers
 
             // The lock lives on a connection of its own outside the pool, so closing it always ends the session and
             // frees the lock, even when the unlock fails or the instance stops.
-            var connectionString = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()) { Pooling = false }.ConnectionString;
+            // Server keepalives end the session, and free the lock, about a minute after the instance's node is gone.
+            var builder = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()) { Pooling = false };
+            builder.Options = $"{builder.Options} -c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3".Trim();
+            var connectionString = builder.ConnectionString;
             var connection = new NpgsqlConnection(connectionString);
             try
             {

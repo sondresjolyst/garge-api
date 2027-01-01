@@ -84,11 +84,11 @@ public class JobLockPostgresTests
             NullLogger<SubscriptionChargeSchedulerService>.Instance);
 
         await using (await HoldAsync(connectionString, JobLock.ChargeSchedulerKey))
-            await scheduler.ScheduleDueChargesAsync(Ct);
+            Assert.False(await scheduler.ScheduleDueChargesAsync(Ct));
         vipps.Verify(v => v.CreateChargeAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<DateTime>(),
             It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Never);
 
-        await scheduler.ScheduleDueChargesAsync(Ct);
+        Assert.True(await scheduler.ScheduleDueChargesAsync(Ct));
         vipps.Verify(v => v.CreateChargeAsync("agr_due", 29900, It.IsAny<DateTime>(),
             It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool?>()), Times.Once);
     });
