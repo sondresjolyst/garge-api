@@ -16,6 +16,9 @@ public class SubscriptionChargeSchedulerServiceTests
     private Mock<ISubscriptionEmailService> Email { get; } = new();
     private Mock<ISecurityNotifier> Notifier { get; } = new();
 
+    // A new scheduler on the same database, as after a restart or on a second instance.
+    private Func<SubscriptionChargeSchedulerService> Restarted { get; set; } = null!;
+
     private (SubscriptionChargeSchedulerService svc, Mock<IVippsService> vipps, ApplicationDbContext db)
         BuildHarness(bool testMode = false, bool testConfigured = true)
     {
@@ -36,7 +39,7 @@ public class SubscriptionChargeSchedulerServiceTests
 
         var provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var svc = new SubscriptionChargeSchedulerService(scopeFactory,
+        Restarted = () => new SubscriptionChargeSchedulerService(scopeFactory,
             Options.Create(new VippsSettings
             {
                 BaseUrl = "https://api.vipps.no",
@@ -44,6 +47,7 @@ public class SubscriptionChargeSchedulerServiceTests
                 TestClientId = testConfigured ? "tid" : "", TestClientSecret = "ts", TestSubscriptionKey = "tk", TestMerchantSerialNumber = "msn-test"
             }),
             NullLogger<SubscriptionChargeSchedulerService>.Instance);
+        var svc = Restarted();
         var db = provider.CreateScope().ServiceProvider.GetRequiredService<ApplicationDbContext>();
         return (svc, vipps, db);
     }
@@ -605,6 +609,21 @@ public class SubscriptionChargeSchedulerServiceTests
             await svc.ScheduleDueChargesAsync(CancellationToken.None);
 
         Notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps refused a charge", It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task Scheduler_AlertThatReachedAnAdmin_IsNotSentAgainAfterARestart()
+    {
+        var (svc, vipps, db) = BuildHarness();
+        await AddAdminAsync(db);
+        await AddDueSubAsync(db);
+        SetupCreate(vipps, new HttpRequestException("down", null, System.Net.HttpStatusCode.ServiceUnavailable));
+        SetupNotifier();
+
+        await svc.ScheduleDueChargesAsync(CancellationToken.None);
+        await Restarted().ScheduleDueChargesAsync(CancellationToken.None);
+
+        Notifier.Verify(n => n.NotifyUserAsync("admin-1", "Vipps refused a charge", It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     private static void SetupAgreement(Mock<IVippsService> vipps, string status) =>
