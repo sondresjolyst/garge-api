@@ -3,7 +3,6 @@ using garge_api.Models;
 using garge_api.Models.Sensor;
 using garge_api.Models.Switch;
 using Microsoft.EntityFrameworkCore;
-using Npgsql;
 
 namespace garge_api.Services
 {
@@ -20,7 +19,7 @@ namespace garge_api.Services
         private static readonly TimeSpan StartupDelay = TimeSpan.FromMinutes(2);
 
         /// <summary>Postgres advisory lock key, so two pods never run the job at the same time.</summary>
-        internal const long LockKey = 0x6761726765_01;
+        internal const long LockKey = JobLock.UnclaimedHistoryKey;
 
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly ILogger<UnclaimedHistoryAnonymizationService> _logger;
@@ -68,38 +67,13 @@ namespace garge_api.Services
         internal static async Task<int> RunOnceAsync(ApplicationDbContext db, IAnonymizationService anonymizer, ILogger logger,
             TimeSpan retention, DateTime now, CancellationToken ct = default)
         {
-            if (!db.Database.IsNpgsql())
-                return await AnonymizeExpiredAsync(db, anonymizer, logger, retention, now, ct);
-
-            // The lock lives on a connection of its own outside the pool, so closing it always ends the session and
-            // frees the lock, even when the unlock fails.
-            var lockConnectionString = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()) { Pooling = false }.ConnectionString;
-            await using var lockConnection = new NpgsqlConnection(lockConnectionString);
-            await lockConnection.OpenAsync(ct);
-            await using (var tryLock = new NpgsqlCommand($"SELECT pg_try_advisory_lock({LockKey})", lockConnection))
+            await using var held = await JobLock.TryTakeAsync(db, LockKey, logger, ct);
+            if (held == null)
             {
-                if (!(bool)(await tryLock.ExecuteScalarAsync(ct))!)
-                {
-                    logger.LogInformation("Skipped anonymizing the history of removed devices, another instance is running it");
-                    return 0;
-                }
+                logger.LogInformation("Skipped anonymizing the history of removed devices, another instance is running it");
+                return 0;
             }
-            try
-            {
-                return await AnonymizeExpiredAsync(db, anonymizer, logger, retention, now, ct);
-            }
-            finally
-            {
-                try
-                {
-                    await using var unlock = new NpgsqlCommand($"SELECT pg_advisory_unlock({LockKey})", lockConnection);
-                    await unlock.ExecuteScalarAsync(CancellationToken.None);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "Releasing the anonymization lock failed, closing its connection frees it");
-                }
-            }
+            return await AnonymizeExpiredAsync(db, anonymizer, logger, retention, now, ct);
         }
 
         // The clock runs from the user's latest removal of the device. A user who claims it again and removes it later

@@ -13,6 +13,7 @@ namespace garge_api.Services
         private readonly VippsSettings _vippsOpts;
         private readonly ILogger<SubscriptionChargeSchedulerService> _logger;
         private static readonly TimeSpan Interval = TimeSpan.FromDays(1);
+        private static readonly TimeSpan SkippedRetry = TimeSpan.FromMinutes(10);
         private static readonly TimeSpan Lookahead = TimeSpan.FromDays(7);
         // The retryDays sent with each charge: the default of VippsCreateChargeRequest.RetryDays in
         // SjolystInnovation.AppKit.Vipps, which VippsService leaves as it is. The library has no public constant for it.
@@ -35,12 +36,14 @@ namespace garge_api.Services
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                await ScheduleDueChargesAsync(stoppingToken);
-                await Task.Delay(Interval, stoppingToken);
+                var swept = await ScheduleDueChargesAsync(stoppingToken);
+                // The instance sweeping now may be the one a deploy stops, so a skipped sweep is tried again soon.
+                await Task.Delay(swept ? Interval : SkippedRetry, stoppingToken);
             }
         }
 
-        internal async Task ScheduleDueChargesAsync(CancellationToken stoppingToken)
+        /// <summary>Runs one sweep. Returns false when another instance was running one, so this one skipped.</summary>
+        internal async Task<bool> ScheduleDueChargesAsync(CancellationToken stoppingToken)
         {
             try
             {
@@ -48,6 +51,13 @@ namespace garge_api.Services
                 var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var vipps = scope.ServiceProvider.GetRequiredService<IVippsService>();
                 var notifier = scope.ServiceProvider.GetRequiredService<ISecurityNotifier>();
+
+                await using var held = await JobLock.TryTakeAsync(db, JobLock.ChargeSchedulerKey, _logger, stoppingToken);
+                if (held == null)
+                {
+                    _logger.LogInformation("ChargeScheduler: skipped, another instance is running the sweep");
+                    return false;
+                }
 
                 var cutoff = DateTime.UtcNow + Lookahead;
 
@@ -186,6 +196,7 @@ namespace garge_api.Services
             {
                 _logger.LogError(ex, "ChargeScheduler: unexpected error during sweep.");
             }
+            return true;
         }
 
         // Every active subscription is charged in the environment it was created in, whatever the current test mode.
