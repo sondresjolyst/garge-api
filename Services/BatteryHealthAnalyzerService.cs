@@ -112,12 +112,16 @@ namespace garge_api.Services
             {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                // Each instance hears every reading. Taking turns on a sensor keeps its health history free of repeated rows.
+                await using var transaction = db.Database.IsNpgsql() ? await db.Database.BeginTransactionAsync(ct) : null;
+                await JobLock.LockForTransactionAsync(db, JobLock.BatteryHealthClass, sensorId, ct);
                 var sensor = await db.Sensors.FindAsync(new object?[] { sensorId }, ct);
                 if (sensor == null || !sensor.Type.Equals(SensorTypes.Voltage, StringComparison.OrdinalIgnoreCase))
                     return;
 
                 await RunForSensorAsync(db, sensor, rebuild, ct);
                 await db.SaveChangesAsync(ct);
+                if (transaction != null) await transaction.CommitAsync(ct);
             }
             finally
             {

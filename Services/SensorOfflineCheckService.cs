@@ -1,4 +1,5 @@
 using garge_api.Constants;
+using garge_api.Helpers;
 using garge_api.Models;
 using garge_api.Models.Push;
 using Microsoft.EntityFrameworkCore;
@@ -18,19 +19,36 @@ namespace garge_api.Services
             var tick = 0;
             while (!stoppingToken.IsCancellationRequested)
             {
-                try { await CheckSecurityAsync(tick % ReconcileEveryTicks == 0, stoppingToken); }
-                catch (Exception ex) { logger.LogError(ex, "Garge Security check error"); }
-
-                if (tick % OfflineCheckEveryTicks == 0)
-                {
-                    try { await CheckAsync(stoppingToken); }
-                    catch (Exception ex) { logger.LogError(ex, "SensorOfflineCheckService error"); }
-                }
+                try { await RunTickAsync(tick, stoppingToken); }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested) { logger.LogError(ex, "SensorOfflineCheckService lock error"); }
                 tick++;
 
                 try { await Task.Delay(Tick, stoppingToken); }
                 catch (OperationCanceledException) { break; }
             }
+        }
+
+        /// <summary>Runs one tick's checks, unless another instance is running its own. Returns whether they ran.</summary>
+        internal async Task<bool> RunTickAsync(int tick, CancellationToken ct)
+        {
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await using var held = await JobLock.TryTakeAsync(db, JobLock.SensorChecksKey, logger, ct);
+            if (held == null)
+            {
+                logger.LogInformation("Sensor checks skipped, another instance is running them");
+                return false;
+            }
+
+            try { await CheckSecurityAsync(tick % ReconcileEveryTicks == 0, ct); }
+            catch (Exception ex) { logger.LogError(ex, "Garge Security check error"); }
+
+            if (tick % OfflineCheckEveryTicks == 0)
+            {
+                try { await CheckAsync(ct); }
+                catch (Exception ex) { logger.LogError(ex, "SensorOfflineCheckService error"); }
+            }
+            return true;
         }
 
         protected virtual async Task CheckSecurityAsync(bool reconcile, CancellationToken ct)

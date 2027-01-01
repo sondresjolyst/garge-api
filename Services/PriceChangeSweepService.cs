@@ -1,3 +1,6 @@
+using garge_api.Helpers;
+using garge_api.Models;
+
 namespace garge_api.Services
 {
     /// <summary>
@@ -23,7 +26,7 @@ namespace garge_api.Services
                 try
                 {
                     using var scope = scopeFactory.CreateScope();
-                    await scope.ServiceProvider.GetRequiredService<IPriceChangeService>().SweepAsync(stoppingToken);
+                    await SweepOnceAsync(scope.ServiceProvider, logger, stoppingToken);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
                 catch (Exception ex)
@@ -36,12 +39,29 @@ namespace garge_api.Services
             }
         }
 
+        /// <summary>Runs one sweep, unless another instance is running one.</summary>
+        internal static async Task<bool> SweepOnceAsync(IServiceProvider services, ILogger logger, CancellationToken ct)
+        {
+            var db = services.GetRequiredService<ApplicationDbContext>();
+            await using var held = await JobLock.TryTakeAsync(db, JobLock.PriceChangeSweepKey, logger, ct);
+            if (held == null)
+            {
+                LogSweepSkipped(logger);
+                return false;
+            }
+            await services.GetRequiredService<IPriceChangeService>().SweepAsync(ct);
+            return true;
+        }
+
         public override void Dispose()
         {
             _trigger.Dispose();
             base.Dispose();
             GC.SuppressFinalize(this);
         }
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Price change sweep skipped, another instance is running one")]
+        private static partial void LogSweepSkipped(ILogger logger);
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Price change sweep failed")]
         private static partial void LogSweepFailed(ILogger logger, Exception ex);

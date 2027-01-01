@@ -49,6 +49,13 @@ namespace garge_api.Services
                 var vipps = scope.ServiceProvider.GetRequiredService<IVippsService>();
                 var notifier = scope.ServiceProvider.GetRequiredService<ISecurityNotifier>();
 
+                await using var held = await JobLock.TryTakeAsync(db, JobLock.ChargeSchedulerKey, _logger, stoppingToken);
+                if (held == null)
+                {
+                    _logger.LogInformation("ChargeScheduler: skipped, another instance is running the sweep");
+                    return;
+                }
+
                 var cutoff = DateTime.UtcNow + Lookahead;
 
                 // A subscription still open after its account is deleted is stopped here, and its agreement is stopped
