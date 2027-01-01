@@ -1,6 +1,7 @@
 using System.Reflection;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Migrations.Operations;
+using garge_api.Helpers;
 using garge_api.Models;
 using Xunit;
 
@@ -186,6 +187,7 @@ public class MigrationSafetyTests
         { "rename index", new RenameIndexOperation { Name = "IX", Table = "T", NewName = "IX2" }, true },
         { "add check constraint", new AddCheckConstraintOperation { Name = "CK", Table = "T", Sql = "x > 0" }, true },
         { "sql", new SqlOperation { Sql = "UPDATE t SET x = 1" }, true },
+        { "non-transactional sql", new NonTransactionalSqlOperation { Statements = ["DROP INDEX CONCURRENTLY IF EXISTS \"IX\";"] }, true },
         { "not null add without default", new AddColumnOperation { Name = "C", Table = "T", ClrType = typeof(string), IsNullable = false }, true },
         { "not null add with default", new AddColumnOperation { Name = "C", Table = "T", ClrType = typeof(string), IsNullable = false, DefaultValue = "" }, false },
         { "not null add with default sql", new AddColumnOperation { Name = "C", Table = "T", ClrType = typeof(DateTime), IsNullable = false, DefaultValueSql = "now()" }, false },
@@ -228,7 +230,7 @@ public class MigrationSafetyTests
     {
         DropTableOperation or DropColumnOperation or RenameTableOperation or RenameColumnOperation
             or RenameIndexOperation or DropIndexOperation or DropPrimaryKeyOperation
-            or DropUniqueConstraintOperation or AddCheckConstraintOperation or SqlOperation => true,
+            or DropUniqueConstraintOperation or AddCheckConstraintOperation or SqlOperation or NonTransactionalSqlOperation => true,
         AddColumnOperation add => !add.IsNullable && add.DefaultValue is null && add.DefaultValueSql is null && add.ComputedColumnSql is null,
         AlterColumnOperation alter => Narrows(alter, alter.OldColumn),
         _ => false
