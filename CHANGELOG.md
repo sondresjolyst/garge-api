@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.29.5](https://github.com/sondresjolyst/garge-api/compare/v2.29.4...v2.29.5) (2027-01-02)
+
+
+### Dependencies
+
+* **nuget:** bump SjolystInnovation.AppKit.AdminStats to 2.0.2 ([#657](https://github.com/sondresjolyst/garge-api/issues/657)) ([f8b92f2](https://github.com/sondresjolyst/garge-api/commit/f8b92f26f09fb69c8c2176fa58c5a8816e2101ff))
+
 ## [2.29.4](https://github.com/sondresjolyst/garge-api/compare/v2.29.3...v2.29.4) (2027-01-02)
 
 
