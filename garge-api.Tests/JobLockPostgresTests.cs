@@ -154,6 +154,127 @@ public class JobLockPostgresTests
         await run.WaitAsync(TimeSpan.FromSeconds(10), Ct);
     });
 
+    [Fact]
+    public Task ElectricityPrices_StartupFetchStoresEachPriceOnceWhenTwoInstancesStart() => RunAsync(async (connectionString, db) =>
+    {
+        var fetcherName = "prices-" + Guid.NewGuid().ToString("N");
+        var fetcherConnection = new NpgsqlConnectionStringBuilder(connectionString) { ApplicationName = fetcherName }.ConnectionString;
+        var logger = new RecordingLogger<ElectricityPriceFetchService>();
+        // One insert for each instance: today's prices, with tomorrow's not published.
+        var handler = new NordPoolHandler { Published = d => d <= DateTime.UtcNow.Date };
+
+        await using var first = Services(fetcherConnection, _ => { });
+        await using var second = Services(fetcherConnection, _ => { });
+        ElectricityPriceFetchService Instance(ServiceProvider provider) => new(provider.GetRequiredService<IServiceScopeFactory>(),
+            handler.Clients(), logger, NullLoggerFactory.Instance);
+
+        // Holds back every insert, so both instances reach the insert before either one stores its rows.
+        await using var tableHolder = new NpgsqlConnection(connectionString);
+        await tableHolder.OpenAsync(Ct);
+        await using var held = await tableHolder.BeginTransactionAsync(Ct);
+        await using (var lockTable = new NpgsqlCommand("LOCK TABLE \"StoredElectricityPrices\" IN SHARE MODE", tableHolder, held))
+            await lockTable.ExecuteNonQueryAsync(Ct);
+
+        var runs = new[] { Instance(first).FetchHourlyOnStartupAsync(Ct), Instance(second).FetchHourlyOnStartupAsync(Ct) };
+        await WaitUntilEachFetchIsDoneOrWaitsAsync(db, fetcherName, runs);
+
+        await held.CommitAsync(Ct);
+        var ran = await Task.WhenAll(runs).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.True(logger.Errors.IsEmpty, string.Join(Environment.NewLine, logger.Errors));
+        Assert.Single(ran, r => r);
+        Assert.Equal(NordPoolHandler.HoursPerDay * 5, await db.StoredElectricityPrices.CountAsync(Ct));
+    });
+
+    [Fact]
+    public Task ElectricityPrices_DailyRefreshFetchesNothingWhileAnotherInstanceFetches() => RunAsync(async (connectionString, db) =>
+    {
+        var handler = new NordPoolHandler();
+        await using var provider = Services(connectionString, _ => { });
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), handler.Clients(),
+            NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
+        var averages = service.AveragesRefresh();
+
+        await using (await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey))
+        await using (await HoldAsync(connectionString, JobLock.ElectricityAveragesFetchKey))
+        {
+            Assert.False(await service.FetchHourlyOnStartupAsync(Ct));
+            Assert.False(await service.FetchAveragesOnStartupAsync(Ct));
+            Assert.False(await service.FetchHourlyRefreshAsync(Ct));
+            Assert.False(await averages(Ct));
+        }
+        Assert.Equal(0, await db.StoredElectricityPrices.CountAsync(Ct));
+
+        Assert.True(await service.FetchHourlyRefreshAsync(Ct));
+        Assert.True(await averages(Ct));
+        Assert.Equal(NordPoolHandler.HoursPerDay * 5 * 2, await db.StoredElectricityPrices.CountAsync(p => p.Resolution == "HOURLY", Ct));
+        Assert.True(await db.StoredElectricityPrices.AnyAsync(p => p.Resolution == "DAILY", Ct));
+        Assert.True(await db.StoredElectricityPrices.AnyAsync(p => p.Resolution == "MONTHLY", Ct));
+    });
+
+    [Fact]
+    public Task ElectricityPrices_HourlyPricesAndAveragesLockApart() => RunAsync(async (connectionString, db) =>
+    {
+        var handler = new NordPoolHandler();
+        await using var provider = Services(connectionString, _ => { });
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), handler.Clients(),
+            NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
+
+        await using (await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey))
+        {
+            Assert.True(await service.FetchAveragesOnStartupAsync(Ct));
+            Assert.True(await service.AveragesRefresh()(Ct));
+        }
+        await using (await HoldAsync(connectionString, JobLock.ElectricityAveragesFetchKey))
+        {
+            Assert.True(await service.FetchHourlyOnStartupAsync(Ct));
+            Assert.True(await service.FetchHourlyRefreshAsync(Ct));
+        }
+    });
+
+    [Fact]
+    public Task ElectricityPrices_StartupFetchRunsOnceAnotherInstanceReleasesTheLock() => RunAsync(async (connectionString, db) =>
+    {
+        var handler = new NordPoolHandler();
+        var logger = new RecordingLogger<ElectricityPriceFetchService>();
+        await using var provider = Services(connectionString, _ => { });
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), handler.Clients(),
+            logger, NullLoggerFactory.Instance) { RetryDelay = TimeSpan.FromMilliseconds(10) };
+
+        var holder = await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey);
+        await service.StartAsync(Ct);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!logger.Infos.Any(i => i.Contains("startup hourly fetch skipped")))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The startup fetch never tried the lock.");
+            await Task.Delay(20, Ct);
+        }
+        Assert.Equal(0, handler.HourlyRequests);
+        await holder.DisposeAsync();
+
+        while (await db.StoredElectricityPrices.CountAsync(p => p.Resolution == "HOURLY", Ct) < NordPoolHandler.HoursPerDay * 5 * 2)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The startup fetch never ran after the lock was free.");
+            await Task.Delay(20, Ct);
+        }
+        await service.StopAsync(Ct);
+        Assert.True(logger.Errors.IsEmpty, string.Join(Environment.NewLine, logger.Errors));
+    });
+
+    private static async Task WaitUntilEachFetchIsDoneOrWaitsAsync(ApplicationDbContext db, string applicationName, Task[] runs)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            var waiting = await db.Database
+                .SqlQuery<int>($"SELECT count(*)::int AS \"Value\" FROM pg_stat_activity WHERE application_name = {applicationName} AND wait_event_type = 'Lock'")
+                .SingleAsync(Ct);
+            if (waiting + runs.Count(r => r.IsCompleted) == runs.Length) return;
+            await Task.Delay(20, Ct);
+        }
+        Assert.Fail("The fetches neither finished nor waited to insert.");
+    }
+
     private static async Task WaitForLockWaitAsync(ApplicationDbContext db, string applicationName, Task run)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);
