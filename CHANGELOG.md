@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.29.3](https://github.com/sondresjolyst/garge-api/compare/v2.29.2...v2.29.3) (2027-01-02)
+
+
+### Dependencies
+
+* **nuget:** bump SjolystInnovation.AppKit.Hosting to 2.0.3 ([#653](https://github.com/sondresjolyst/garge-api/issues/653)) ([bcbcc1b](https://github.com/sondresjolyst/garge-api/commit/bcbcc1be4f71de98c8a5de1df36b7aedcd002c8a))
+
 ## [2.29.2](https://github.com/sondresjolyst/garge-api/compare/v2.29.1...v2.29.2) (2027-01-01)
 
 
