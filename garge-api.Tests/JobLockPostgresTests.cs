@@ -154,6 +154,71 @@ public class JobLockPostgresTests
         await run.WaitAsync(TimeSpan.FromSeconds(10), Ct);
     });
 
+    [Fact]
+    public Task ElectricityPrices_StartupFetchStoresEachPriceOnceWhenTwoInstancesStart() => RunAsync(async (connectionString, db) =>
+    {
+        var fetcherName = "prices-" + Guid.NewGuid().ToString("N");
+        var fetcherConnection = new NpgsqlConnectionStringBuilder(connectionString) { ApplicationName = fetcherName }.ConnectionString;
+        var logger = new RecordingLogger<ElectricityPriceFetchService>();
+        var handler = new NordPoolHandler(DateTime.UtcNow.Date);
+        var httpClients = new Mock<IHttpClientFactory>();
+        httpClients.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, disposeHandler: false));
+
+        await using var first = Services(fetcherConnection, _ => { });
+        await using var second = Services(fetcherConnection, _ => { });
+        ElectricityPriceFetchService Instance(ServiceProvider provider) => new(provider.GetRequiredService<IServiceScopeFactory>(),
+            httpClients.Object, logger, NullLoggerFactory.Instance);
+
+        // Holds back every insert, so both instances reach the insert before either one stores its rows.
+        await using var tableHolder = new NpgsqlConnection(connectionString);
+        await tableHolder.OpenAsync(Ct);
+        await using var held = await tableHolder.BeginTransactionAsync(Ct);
+        await using (var lockTable = new NpgsqlCommand("LOCK TABLE \"StoredElectricityPrices\" IN SHARE MODE", tableHolder, held))
+            await lockTable.ExecuteNonQueryAsync(Ct);
+
+        var runs = new[] { Instance(first).FetchAllOnStartupAsync(Ct), Instance(second).FetchAllOnStartupAsync(Ct) };
+        await WaitUntilEachFetchIsDoneOrWaitsAsync(db, fetcherName, runs);
+
+        await held.CommitAsync(Ct);
+        var ran = await Task.WhenAll(runs).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.True(logger.Errors.IsEmpty, string.Join(Environment.NewLine, logger.Errors));
+        Assert.Single(ran, r => r);
+        Assert.Equal(NordPoolHandler.HoursPerDay * 5, await db.StoredElectricityPrices.CountAsync(Ct));
+    });
+
+    [Fact]
+    public Task ElectricityPrices_DailyRefreshFetchesNothingWhileAnotherInstanceFetches() => RunAsync(async (connectionString, _) =>
+    {
+        var handler = new NordPoolHandler(DateTime.UtcNow.Date);
+        var httpClients = new Mock<IHttpClientFactory>();
+        httpClients.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, disposeHandler: false));
+        await using var provider = Services(connectionString, _ => { });
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), httpClients.Object,
+            NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
+
+        await using (await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey))
+            Assert.False(await service.FetchDailyRefreshAsync(Ct));
+        Assert.Equal(0, handler.Requests);
+
+        Assert.True(await service.FetchDailyRefreshAsync(Ct));
+        Assert.Equal(4, handler.Requests);
+    });
+
+    private static async Task WaitUntilEachFetchIsDoneOrWaitsAsync(ApplicationDbContext db, string applicationName, Task[] runs)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            var waiting = await db.Database
+                .SqlQuery<int>($"SELECT count(*)::int AS \"Value\" FROM pg_stat_activity WHERE application_name = {applicationName} AND wait_event_type = 'Lock'")
+                .SingleAsync(Ct);
+            if (waiting + runs.Count(r => r.IsCompleted) == runs.Length) return;
+            await Task.Delay(20, Ct);
+        }
+        Assert.Fail("The fetches neither finished nor waited to insert.");
+    }
+
     private static async Task WaitForLockWaitAsync(ApplicationDbContext db, string applicationName, Task run)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);

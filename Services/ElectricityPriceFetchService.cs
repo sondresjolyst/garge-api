@@ -1,3 +1,4 @@
+using garge_api.Helpers;
 using garge_api.Models;
 using garge_api.Models.Electricity;
 using garge_api.Services;
@@ -25,27 +26,50 @@ namespace garge_api.Services
             _loggerFactory = loggerFactory;
         }
 
+        internal TimeSpan RetryDelay { get; init; } = TimeSpan.FromMinutes(1);
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            await FetchAllOnStartupAsync(stoppingToken);
-
-            while (!stoppingToken.IsCancellationRequested)
+            try
             {
-                var now = DateTime.UtcNow;
-                var next14 = new DateTime(now.Year, now.Month, now.Day, 14, 0, 0, DateTimeKind.Utc);
-                if (now >= next14)
-                    next14 = next14.AddDays(1);
+                await FetchUntilDoneAsync(FetchAllOnStartupAsync, stoppingToken);
 
-                _logger.LogInformation("ElectricityPriceFetchService: next fetch at {Next14} UTC", next14);
+                while (!stoppingToken.IsCancellationRequested)
+                {
+                    var now = DateTime.UtcNow;
+                    var next14 = new DateTime(now.Year, now.Month, now.Day, 14, 0, 0, DateTimeKind.Utc);
+                    if (now >= next14)
+                        next14 = next14.AddDays(1);
 
-                try { await Task.Delay(next14 - now, stoppingToken); }
-                catch (OperationCanceledException) { break; }
+                    _logger.LogInformation("ElectricityPriceFetchService: next fetch at {Next14} UTC", next14);
 
-                await FetchDailyRefreshAsync(stoppingToken);
+                    await Task.Delay(next14 - now, stoppingToken);
+                    await FetchUntilDoneAsync(FetchDailyRefreshAsync, stoppingToken);
+                }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        }
+
+        private async Task FetchUntilDoneAsync(Func<CancellationToken, Task<bool>> fetch, CancellationToken stoppingToken)
+        {
+            while (true)
+            {
+                try
+                {
+                    await fetch(stoppingToken);
+                    return;
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "ElectricityPriceFetchService: fetch failed, retrying in {RetryDelay}", RetryDelay);
+                }
+                await Task.Delay(RetryDelay, stoppingToken);
             }
         }
 
-        private async Task FetchAllOnStartupAsync(CancellationToken stoppingToken)
+        /// <summary>Fetches the prices the database lacks, unless another instance is fetching. Returns whether it ran.</summary>
+        internal async Task<bool> FetchAllOnStartupAsync(CancellationToken stoppingToken)
         {
             var now = DateTime.UtcNow;
             var prevYear = now.Year - 1;
@@ -53,6 +77,12 @@ namespace garge_api.Services
 
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await using var held = await JobLock.TryTakeAsync(db, JobLock.ElectricityPriceFetchKey, _logger, stoppingToken);
+            if (held == null)
+            {
+                _logger.LogInformation("ElectricityPriceFetchService: startup fetch skipped, another instance is fetching");
+                return false;
+            }
 
             var tasks = new List<Task>
             {
@@ -82,6 +112,7 @@ namespace garge_api.Services
                 _logger.LogInformation("ElectricityPriceFetchService: skipping MONTHLY {Year} — already in DB", currYear);
 
             await Task.WhenAll(tasks);
+            return true;
         }
 
         private static Task<bool> HasDataForYearAsync(ApplicationDbContext db, string resolution, int year, CancellationToken ct)
@@ -108,10 +139,20 @@ namespace garge_api.Services
                 .AnyAsync(p => p.Resolution == "MONTHLY" && p.DeliveryStart >= monthStart && p.DeliveryStart < nextMonth, ct);
         }
 
-        private async Task FetchDailyRefreshAsync(CancellationToken stoppingToken)
+        /// <summary>Refreshes this year's prices, unless another instance is fetching. Returns whether it ran.</summary>
+        internal async Task<bool> FetchDailyRefreshAsync(CancellationToken stoppingToken)
         {
             var now = DateTime.UtcNow;
             var currYear = now.Year;
+
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await using var held = await JobLock.TryTakeAsync(db, JobLock.ElectricityPriceFetchKey, _logger, stoppingToken);
+            if (held == null)
+            {
+                _logger.LogInformation("ElectricityPriceFetchService: daily refresh skipped, another instance is fetching");
+                return false;
+            }
 
             // HOURLY: today (refreshes any slots published after startup) + next day
             await FetchAndStoreAsync("HOURLY", now, stoppingToken);
@@ -119,6 +160,7 @@ namespace garge_api.Services
             // DAILY + MONTHLY: refresh current year
             await FetchAndStoreAsync("DAILY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken);
             await FetchAndStoreAsync("MONTHLY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken);
+            return true;
         }
 
         private async Task FetchAndStoreAsync(string resolution, DateTime date, CancellationToken stoppingToken)
