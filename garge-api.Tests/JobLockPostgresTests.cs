@@ -213,6 +213,26 @@ public class JobLockPostgresTests
     });
 
     [Fact]
+    public Task ElectricityPrices_HourlyPricesAndAveragesLockApart() => RunAsync(async (connectionString, db) =>
+    {
+        var handler = new NordPoolHandler();
+        await using var provider = Services(connectionString, _ => { });
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), handler.Clients(),
+            NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
+
+        await using (await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey))
+        {
+            Assert.True(await service.FetchAveragesOnStartupAsync(Ct));
+            Assert.True(await service.AveragesRefresh()(Ct));
+        }
+        await using (await HoldAsync(connectionString, JobLock.ElectricityAveragesFetchKey))
+        {
+            Assert.True(await service.FetchHourlyOnStartupAsync(Ct));
+            Assert.True(await service.FetchHourlyRefreshAsync(Ct));
+        }
+    });
+
+    [Fact]
     public Task ElectricityPrices_StartupFetchRunsOnceAnotherInstanceReleasesTheLock() => RunAsync(async (connectionString, db) =>
     {
         var handler = new NordPoolHandler();

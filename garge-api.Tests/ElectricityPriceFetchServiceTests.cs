@@ -84,7 +84,10 @@ public class ElectricityPriceFetchServiceTests
         }
 
         Assert.False(service.ExecuteTask!.IsCompleted);
+        var errors = logger.Errors.Count;
         await service.StopAsync(Ct);
+        Assert.True(service.ExecuteTask.IsCompletedSuccessfully);
+        Assert.Equal(errors, logger.Errors.Count);
     }
 
     [Fact]
@@ -130,11 +133,13 @@ public class ElectricityPriceFetchServiceTests
     {
         await using var provider = InMemoryServices();
         var handler = new NordPoolHandler { AggregateFailures = 1 };
+        var logger = new RecordingLogger<ElectricityPriceFetchService>();
         var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(),
-            handler.Clients(), NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
+            handler.Clients(), logger, NullLoggerFactory.Instance);
         var refresh = service.AveragesRefresh();
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => refresh(Ct));
+        Assert.False(await refresh(Ct));
+        Assert.Contains(logger.Errors, e => e.Contains("DAILY averages") && e.Contains("503"));
         var requests = handler.AggregateRequests;
 
         Assert.True(await refresh(Ct));

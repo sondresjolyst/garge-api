@@ -209,8 +209,8 @@ namespace garge_api.Services
         }
 
         /// <summary>
-        /// One daily refresh of this year's daily and monthly averages. Each call fetches the averages a failed call left
-        /// out, unless another instance is fetching them, and returns whether all are refreshed.
+        /// One daily refresh of this year's daily and monthly averages. Each call fetches the averages an earlier call
+        /// failed to refresh, unless another instance is fetching them, and returns whether all are refreshed.
         /// </summary>
         internal Func<CancellationToken, Task<bool>> AveragesRefresh()
         {
@@ -227,7 +227,6 @@ namespace garge_api.Services
                     return false;
                 }
 
-                Exception? failed = null;
                 foreach (var resolution in pending.ToList())
                 {
                     try
@@ -237,12 +236,10 @@ namespace garge_api.Services
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
                     {
-                        failed ??= ex;
+                        _logger.LogError(ex, "ElectricityPriceFetchService: refreshing {Resolution} averages for {Year} failed", resolution, year);
                     }
                 }
-                if (failed != null)
-                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
-                return true;
+                return pending.Count == 0;
             };
         }
 
