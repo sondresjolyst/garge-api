@@ -16,13 +16,16 @@ namespace garge_api.Services
             _logger = logger;
         }
 
-        public async Task<PriceResponse?> FetchPricesAsync(string dataType, DateTime? endDate = null, List<string>? areas = null, string currency = "NOK")
+        public async Task<PriceResponse?> FetchPricesAsync(string dataType, DateTime? endDate = null, List<string>? areas = null, string currency = "NOK", CancellationToken ct = default)
         {
             areas ??= new List<string>();
             var (apiUrl, parameters) = GetUrlParams(dataType, endDate, areas, currency);
-            var response = await _httpClient.GetAsync($"{apiUrl}?{parameters}");
+            var response = await _httpClient.GetAsync($"{apiUrl}?{parameters}", ct);
             response.EnsureSuccessStatusCode();
-            var content = await response.Content.ReadAsStringAsync();
+            // Nord Pool answers 204 for a day whose prices are not published yet.
+            if (response.StatusCode == System.Net.HttpStatusCode.NoContent)
+                return null;
+            var content = await response.Content.ReadAsStringAsync(ct);
 
             var json = JsonConvert.DeserializeObject<dynamic>(content);
             if (json == null)

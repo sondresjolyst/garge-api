@@ -26,7 +26,7 @@ namespace garge_api.Services
             _loggerFactory = loggerFactory;
         }
 
-        internal TimeSpan RetryDelay { get; init; } = TimeSpan.FromMinutes(1);
+        internal TimeSpan RetryDelay { get; init; } = TimeSpan.FromMinutes(5);
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
@@ -56,8 +56,9 @@ namespace garge_api.Services
             {
                 try
                 {
-                    await fetch(stoppingToken);
-                    return;
+                    if (await fetch(stoppingToken))
+                        return;
+                    _logger.LogInformation("ElectricityPriceFetchService: prices not stored yet, trying again in {RetryDelay}", RetryDelay);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
                 catch (Exception ex)
@@ -68,7 +69,10 @@ namespace garge_api.Services
             }
         }
 
-        /// <summary>Fetches the prices the database lacks, unless another instance is fetching. Returns whether it ran.</summary>
+        /// <summary>
+        /// Fetches the prices the database lacks, unless another instance is fetching. Returns whether today's hourly
+        /// prices are stored.
+        /// </summary>
         internal async Task<bool> FetchAllOnStartupAsync(CancellationToken stoppingToken)
         {
             var now = DateTime.UtcNow;
@@ -84,35 +88,45 @@ namespace garge_api.Services
                 return false;
             }
 
-            var tasks = new List<Task>
-            {
-                // HOURLY: always refresh — intraday prices update throughout the day
-                FetchAndStoreAsync("HOURLY", now, stoppingToken),
-                FetchAndStoreAsync("HOURLY", now.AddDays(1), stoppingToken),
-            };
+            var fetches = new List<(string Resolution, DateTime Date)>();
+
+            if (!await HasHourlyDayAsync(db, now, stoppingToken))
+                fetches.Add(("HOURLY", now));
+            // Tomorrow's prices are often not published yet at startup. The daily refresh waits for them.
+            if (!await HasHourlyDayAsync(db, now.AddDays(1), stoppingToken))
+                fetches.Add(("HOURLY", now.AddDays(1)));
 
             if (!await HasDataForYearAsync(db, "DAILY", prevYear, stoppingToken))
-                tasks.Add(FetchAndStoreAsync("DAILY", new DateTime(prevYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken));
+                fetches.Add(("DAILY", new DateTime(prevYear, 12, 31, 0, 0, 0, DateTimeKind.Utc)));
             else
                 _logger.LogInformation("ElectricityPriceFetchService: skipping DAILY {Year} — already in DB", prevYear);
 
             if (!await HasTodaysDailyAsync(db, stoppingToken))
-                tasks.Add(FetchAndStoreAsync("DAILY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken));
+                fetches.Add(("DAILY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc)));
             else
                 _logger.LogInformation("ElectricityPriceFetchService: skipping DAILY {Year} — already in DB", currYear);
 
             if (!await HasDataForYearAsync(db, "MONTHLY", prevYear, stoppingToken))
-                tasks.Add(FetchAndStoreAsync("MONTHLY", new DateTime(prevYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken));
+                fetches.Add(("MONTHLY", new DateTime(prevYear, 12, 31, 0, 0, 0, DateTimeKind.Utc)));
             else
                 _logger.LogInformation("ElectricityPriceFetchService: skipping MONTHLY {Year} — already in DB", prevYear);
 
             if (!await HasThisMonthMonthlyAsync(db, stoppingToken))
-                tasks.Add(FetchAndStoreAsync("MONTHLY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken));
+                fetches.Add(("MONTHLY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc)));
             else
                 _logger.LogInformation("ElectricityPriceFetchService: skipping MONTHLY {Year} — already in DB", currYear);
 
-            await Task.WhenAll(tasks);
-            return true;
+            await Task.WhenAll(fetches.Select(f => FetchAndStoreAsync(f.Resolution, f.Date, stoppingToken)));
+            return await HasHourlyDayAsync(db, now, stoppingToken);
+        }
+
+        // NordPool's date is the delivery day in Norway, which starts an hour or two before midnight UTC.
+        private static Task<bool> HasHourlyDayAsync(ApplicationDbContext db, DateTime date, CancellationToken ct)
+        {
+            var start = date.Date;
+            var end = start.AddHours(20);
+            return db.StoredElectricityPrices
+                .AnyAsync(p => p.Resolution == "HOURLY" && p.DeliveryStart >= start && p.DeliveryStart < end, ct);
         }
 
         private static Task<bool> HasDataForYearAsync(ApplicationDbContext db, string resolution, int year, CancellationToken ct)
@@ -139,7 +153,10 @@ namespace garge_api.Services
                 .AnyAsync(p => p.Resolution == "MONTHLY" && p.DeliveryStart >= monthStart && p.DeliveryStart < nextMonth, ct);
         }
 
-        /// <summary>Refreshes this year's prices, unless another instance is fetching. Returns whether it ran.</summary>
+        /// <summary>
+        /// Stores tomorrow's prices and refreshes this year's averages, unless another instance is fetching. Returns
+        /// whether tomorrow's hourly prices are stored.
+        /// </summary>
         internal async Task<bool> FetchDailyRefreshAsync(CancellationToken stoppingToken)
         {
             var now = DateTime.UtcNow;
@@ -154,102 +171,98 @@ namespace garge_api.Services
                 return false;
             }
 
-            // HOURLY: today (refreshes any slots published after startup) + next day
-            await FetchAndStoreAsync("HOURLY", now, stoppingToken);
-            await FetchAndStoreAsync("HOURLY", now.AddDays(1), stoppingToken);
-            // DAILY + MONTHLY: refresh current year
+            if (await HasHourlyDayAsync(db, now.AddDays(1), stoppingToken))
+                return true;
+
+            if (!await HasHourlyDayAsync(db, now, stoppingToken))
+                await FetchAndStoreAsync("HOURLY", now, stoppingToken);
             await FetchAndStoreAsync("DAILY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken);
             await FetchAndStoreAsync("MONTHLY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken);
-            return true;
+            // Last, so stored prices for tomorrow mean the whole refresh has run.
+            await FetchAndStoreAsync("HOURLY", now.AddDays(1), stoppingToken);
+            return await HasHourlyDayAsync(db, now.AddDays(1), stoppingToken);
         }
 
         private async Task FetchAndStoreAsync(string resolution, DateTime date, CancellationToken stoppingToken)
         {
             _logger.LogInformation("ElectricityPriceFetchService: fetching {Resolution} prices for {Date:yyyy-MM-dd}", resolution, date);
-            try
+            var httpClient = _httpClientFactory.CreateClient();
+            // Use real logger so NordPool parse warnings (e.g. missing JSON keys) are visible.
+            var nordPoolService = new NordPoolService(httpClient, _loggerFactory.CreateLogger<NordPoolService>());
+
+            var priceResponse = await nordPoolService.FetchPricesAsync(resolution, date, Areas.ToList(), "NOK", stoppingToken);
+            if (priceResponse == null)
             {
-                var httpClient = _httpClientFactory.CreateClient();
-                // Use real logger so NordPool parse warnings (e.g. missing JSON keys) are visible.
-                var nordPoolService = new NordPoolService(httpClient, _loggerFactory.CreateLogger<NordPoolService>());
-
-                var priceResponse = await nordPoolService.FetchPricesAsync(resolution, date, Areas.ToList(), "NOK");
-                if (priceResponse == null)
-                {
-                    _logger.LogWarning("ElectricityPriceFetchService: no {Resolution} data returned for {Date:yyyy-MM-dd}", resolution, date);
-                    return;
-                }
-
-                if (priceResponse.Areas.Count == 0)
-                {
-                    _logger.LogWarning("ElectricityPriceFetchService: NordPool returned empty areas for {Resolution} on {Date:yyyy-MM-dd} — no entries stored.", resolution, date);
-                    return;
-                }
-
-                using var scope = _scopeFactory.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-                var fetchedAt = DateTime.UtcNow;
-                var totalStored = 0;
-
-                // Collect all delivery starts from the response so we can bulk-fetch existing rows
-                // in a single query per area instead of one query per entry (N+1).
-                foreach (var (area, areaPrices) in priceResponse.Areas)
-                {
-                    if (!Areas.Contains(area)) continue;
-
-                    if (areaPrices.Values.Count == 0)
-                    {
-                        _logger.LogWarning("ElectricityPriceFetchService: 0 entries for area {Area} {Resolution} on {Date:yyyy-MM-dd}.", area, resolution, date);
-                        continue;
-                    }
-
-                    var incomingStarts = areaPrices.Values
-                        .Select(e => e.Start)
-                        .ToHashSet();
-
-                    var existing = await db.StoredElectricityPrices
-                        .Where(p => p.Area == area && p.Resolution == resolution && incomingStarts.Contains(p.DeliveryStart))
-                        .ToDictionaryAsync(p => p.DeliveryStart, stoppingToken);
-
-                    foreach (var entry in areaPrices.Values)
-                    {
-                        var deliveryStart = entry.Start;
-                        var deliveryEnd = entry.End;
-                        var valueKwh = (double)(entry.Value / 1000m);
-
-                        if (existing.TryGetValue(deliveryStart, out var row))
-                        {
-                            // Refetches return mostly unchanged prices. Rewriting those rows only leaves dead
-                            // tuples behind, so FetchedAt marks when the stored value last changed.
-                            if (row.Value != valueKwh)
-                            {
-                                row.Value = valueKwh;
-                                row.FetchedAt = fetchedAt;
-                            }
-                        }
-                        else
-                        {
-                            db.StoredElectricityPrices.Add(new StoredElectricityPrice
-                            {
-                                Area = area,
-                                Resolution = resolution,
-                                DeliveryStart = deliveryStart,
-                                DeliveryEnd = deliveryEnd,
-                                Value = valueKwh,
-                                Currency = priceResponse.Currency,
-                                FetchedAt = fetchedAt,
-                            });
-                        }
-                        totalStored++;
-                    }
-                }
-
-                await db.SaveChangesAsync(stoppingToken);
-                _logger.LogInformation("ElectricityPriceFetchService: stored {Count} {Resolution} entries for {Date:yyyy-MM-dd}", totalStored, resolution, date);
+                _logger.LogWarning("ElectricityPriceFetchService: no {Resolution} data returned for {Date:yyyy-MM-dd}", resolution, date);
+                return;
             }
-            catch (Exception ex)
+
+            if (priceResponse.Areas.Count == 0)
             {
-                _logger.LogError(ex, "ElectricityPriceFetchService: error fetching {Resolution} prices for {Date:yyyy-MM-dd}", resolution, date);
+                _logger.LogWarning("ElectricityPriceFetchService: NordPool returned empty areas for {Resolution} on {Date:yyyy-MM-dd} — no entries stored.", resolution, date);
+                return;
             }
+
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            var fetchedAt = DateTime.UtcNow;
+            var totalStored = 0;
+
+            // Collect all delivery starts from the response so we can bulk-fetch existing rows
+            // in a single query per area instead of one query per entry (N+1).
+            foreach (var (area, areaPrices) in priceResponse.Areas)
+            {
+                if (!Areas.Contains(area)) continue;
+
+                if (areaPrices.Values.Count == 0)
+                {
+                    _logger.LogWarning("ElectricityPriceFetchService: 0 entries for area {Area} {Resolution} on {Date:yyyy-MM-dd}.", area, resolution, date);
+                    continue;
+                }
+
+                var incomingStarts = areaPrices.Values
+                    .Select(e => e.Start)
+                    .ToHashSet();
+
+                var existing = await db.StoredElectricityPrices
+                    .Where(p => p.Area == area && p.Resolution == resolution && incomingStarts.Contains(p.DeliveryStart))
+                    .ToDictionaryAsync(p => p.DeliveryStart, stoppingToken);
+
+                foreach (var entry in areaPrices.Values)
+                {
+                    var deliveryStart = entry.Start;
+                    var deliveryEnd = entry.End;
+                    var valueKwh = (double)(entry.Value / 1000m);
+
+                    if (existing.TryGetValue(deliveryStart, out var row))
+                    {
+                        // Refetches return mostly unchanged prices. Rewriting those rows only leaves dead
+                        // tuples behind, so FetchedAt marks when the stored value last changed.
+                        if (row.Value != valueKwh)
+                        {
+                            row.Value = valueKwh;
+                            row.FetchedAt = fetchedAt;
+                        }
+                    }
+                    else
+                    {
+                        db.StoredElectricityPrices.Add(new StoredElectricityPrice
+                        {
+                            Area = area,
+                            Resolution = resolution,
+                            DeliveryStart = deliveryStart,
+                            DeliveryEnd = deliveryEnd,
+                            Value = valueKwh,
+                            Currency = priceResponse.Currency,
+                            FetchedAt = fetchedAt,
+                        });
+                    }
+                    totalStored++;
+                }
+            }
+
+            await db.SaveChangesAsync(stoppingToken);
+            _logger.LogInformation("ElectricityPriceFetchService: stored {Count} {Resolution} entries for {Date:yyyy-MM-dd}", totalStored, resolution, date);
         }
     }
 }

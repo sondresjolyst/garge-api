@@ -160,14 +160,13 @@ public class JobLockPostgresTests
         var fetcherName = "prices-" + Guid.NewGuid().ToString("N");
         var fetcherConnection = new NpgsqlConnectionStringBuilder(connectionString) { ApplicationName = fetcherName }.ConnectionString;
         var logger = new RecordingLogger<ElectricityPriceFetchService>();
-        var handler = new NordPoolHandler(DateTime.UtcNow.Date);
-        var httpClients = new Mock<IHttpClientFactory>();
-        httpClients.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, disposeHandler: false));
+        // One insert for each instance: today's prices, with tomorrow's not published and no averages.
+        var handler = new NordPoolHandler { Aggregates = false, Published = d => d <= DateTime.UtcNow.Date };
 
         await using var first = Services(fetcherConnection, _ => { });
         await using var second = Services(fetcherConnection, _ => { });
         ElectricityPriceFetchService Instance(ServiceProvider provider) => new(provider.GetRequiredService<IServiceScopeFactory>(),
-            httpClients.Object, logger, NullLoggerFactory.Instance);
+            handler.Clients(), logger, NullLoggerFactory.Instance);
 
         // Holds back every insert, so both instances reach the insert before either one stores its rows.
         await using var tableHolder = new NpgsqlConnection(connectionString);
@@ -190,11 +189,9 @@ public class JobLockPostgresTests
     [Fact]
     public Task ElectricityPrices_DailyRefreshFetchesNothingWhileAnotherInstanceFetches() => RunAsync(async (connectionString, _) =>
     {
-        var handler = new NordPoolHandler(DateTime.UtcNow.Date);
-        var httpClients = new Mock<IHttpClientFactory>();
-        httpClients.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, disposeHandler: false));
+        var handler = new NordPoolHandler();
         await using var provider = Services(connectionString, _ => { });
-        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), httpClients.Object,
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), handler.Clients(),
             NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
 
         await using (await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey))
@@ -203,6 +200,35 @@ public class JobLockPostgresTests
 
         Assert.True(await service.FetchDailyRefreshAsync(Ct));
         Assert.Equal(4, handler.Requests);
+    });
+
+    [Fact]
+    public Task ElectricityPrices_StartupFetchRunsOnceAnotherInstanceReleasesTheLock() => RunAsync(async (connectionString, db) =>
+    {
+        var handler = new NordPoolHandler();
+        var logger = new RecordingLogger<ElectricityPriceFetchService>();
+        await using var provider = Services(connectionString, _ => { });
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), handler.Clients(),
+            logger, NullLoggerFactory.Instance) { RetryDelay = TimeSpan.FromMilliseconds(10) };
+
+        var holder = await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey);
+        await service.StartAsync(Ct);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!logger.Infos.Any(i => i.Contains("startup fetch skipped")))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The startup fetch never tried the lock.");
+            await Task.Delay(20, Ct);
+        }
+        Assert.Equal(0, handler.Requests);
+        await holder.DisposeAsync();
+
+        while (await db.StoredElectricityPrices.CountAsync(p => p.Resolution == "HOURLY", Ct) < NordPoolHandler.HoursPerDay * 5 * 2)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The startup fetch never ran after the lock was free.");
+            await Task.Delay(20, Ct);
+        }
+        await service.StopAsync(Ct);
+        Assert.True(logger.Errors.IsEmpty, string.Join(Environment.NewLine, logger.Errors));
     });
 
     private static async Task WaitUntilEachFetchIsDoneOrWaitsAsync(ApplicationDbContext db, string applicationName, Task[] runs)
