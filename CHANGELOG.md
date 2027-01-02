@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.29.4](https://github.com/sondresjolyst/garge-api/compare/v2.29.3...v2.29.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* **prices:** fetch electricity prices on one instance at a time ([#655](https://github.com/sondresjolyst/garge-api/issues/655)) ([fd1f769](https://github.com/sondresjolyst/garge-api/commit/fd1f7690caf26035ab0f114f441859b37f76f87b))
+
 ## [2.29.3](https://github.com/sondresjolyst/garge-api/compare/v2.29.2...v2.29.3) (2027-01-02)
 
 
