@@ -160,8 +160,8 @@ public class JobLockPostgresTests
         var fetcherName = "prices-" + Guid.NewGuid().ToString("N");
         var fetcherConnection = new NpgsqlConnectionStringBuilder(connectionString) { ApplicationName = fetcherName }.ConnectionString;
         var logger = new RecordingLogger<ElectricityPriceFetchService>();
-        // One insert for each instance: today's prices, with tomorrow's not published and no averages.
-        var handler = new NordPoolHandler { Aggregates = false, Published = d => d <= DateTime.UtcNow.Date };
+        // One insert for each instance: today's prices, with tomorrow's not published.
+        var handler = new NordPoolHandler { Published = d => d <= DateTime.UtcNow.Date };
 
         await using var first = Services(fetcherConnection, _ => { });
         await using var second = Services(fetcherConnection, _ => { });
@@ -175,7 +175,7 @@ public class JobLockPostgresTests
         await using (var lockTable = new NpgsqlCommand("LOCK TABLE \"StoredElectricityPrices\" IN SHARE MODE", tableHolder, held))
             await lockTable.ExecuteNonQueryAsync(Ct);
 
-        var runs = new[] { Instance(first).FetchAllOnStartupAsync(Ct), Instance(second).FetchAllOnStartupAsync(Ct) };
+        var runs = new[] { Instance(first).FetchHourlyOnStartupAsync(Ct), Instance(second).FetchHourlyOnStartupAsync(Ct) };
         await WaitUntilEachFetchIsDoneOrWaitsAsync(db, fetcherName, runs);
 
         await held.CommitAsync(Ct);
@@ -187,19 +187,29 @@ public class JobLockPostgresTests
     });
 
     [Fact]
-    public Task ElectricityPrices_DailyRefreshFetchesNothingWhileAnotherInstanceFetches() => RunAsync(async (connectionString, _) =>
+    public Task ElectricityPrices_DailyRefreshFetchesNothingWhileAnotherInstanceFetches() => RunAsync(async (connectionString, db) =>
     {
         var handler = new NordPoolHandler();
         await using var provider = Services(connectionString, _ => { });
         var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(), handler.Clients(),
             NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
+        var averages = service.AveragesRefresh();
 
         await using (await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey))
-            Assert.False(await service.FetchDailyRefreshAsync(Ct));
-        Assert.Equal(0, handler.Requests);
+        await using (await HoldAsync(connectionString, JobLock.ElectricityAveragesFetchKey))
+        {
+            Assert.False(await service.FetchHourlyOnStartupAsync(Ct));
+            Assert.False(await service.FetchAveragesOnStartupAsync(Ct));
+            Assert.False(await service.FetchHourlyRefreshAsync(Ct));
+            Assert.False(await averages(Ct));
+        }
+        Assert.Equal(0, await db.StoredElectricityPrices.CountAsync(Ct));
 
-        Assert.True(await service.FetchDailyRefreshAsync(Ct));
-        Assert.Equal(4, handler.Requests);
+        Assert.True(await service.FetchHourlyRefreshAsync(Ct));
+        Assert.True(await averages(Ct));
+        Assert.Equal(NordPoolHandler.HoursPerDay * 5 * 2, await db.StoredElectricityPrices.CountAsync(p => p.Resolution == "HOURLY", Ct));
+        Assert.True(await db.StoredElectricityPrices.AnyAsync(p => p.Resolution == "DAILY", Ct));
+        Assert.True(await db.StoredElectricityPrices.AnyAsync(p => p.Resolution == "MONTHLY", Ct));
     });
 
     [Fact]
@@ -214,12 +224,12 @@ public class JobLockPostgresTests
         var holder = await HoldAsync(connectionString, JobLock.ElectricityPriceFetchKey);
         await service.StartAsync(Ct);
         var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (!logger.Infos.Any(i => i.Contains("startup fetch skipped")))
+        while (!logger.Infos.Any(i => i.Contains("startup hourly fetch skipped")))
         {
             Assert.True(DateTime.UtcNow < deadline, "The startup fetch never tried the lock.");
             await Task.Delay(20, Ct);
         }
-        Assert.Equal(0, handler.Requests);
+        Assert.Equal(0, handler.HourlyRequests);
         await holder.DisposeAsync();
 
         while (await db.StoredElectricityPrices.CountAsync(p => p.Resolution == "HOURLY", Ct) < NordPoolHandler.HoursPerDay * 5 * 2)

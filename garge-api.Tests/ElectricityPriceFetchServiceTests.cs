@@ -65,21 +65,80 @@ public class ElectricityPriceFetchServiceTests
     }
 
     [Fact]
-    public async Task DailyRefresh_IsNotDoneUntilTomorrowsPricesAreStored()
+    public async Task StartupFetch_StoresHourlyPricesWhileTheAveragesFail()
     {
         await using var provider = InMemoryServices();
-        var handler = new NordPoolHandler { Published = d => d <= DateTime.UtcNow.Date };
+        var handler = new NordPoolHandler { AggregateFailures = int.MaxValue };
+        var logger = new RecordingLogger<ElectricityPriceFetchService>();
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(),
+            handler.Clients(), logger, NullLoggerFactory.Instance) { RetryDelay = TimeSpan.FromMilliseconds(10) };
+
+        await service.StartAsync(Ct);
+        await WaitUntilAsync(service, logger, provider, db => db.StoredElectricityPrices.CountAsync(p => p.Resolution == "HOURLY", Ct),
+            NordPoolHandler.HoursPerDay * 5 * 2);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!logger.Infos.Any(i => i.Contains("next hourly fetch at")))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The hourly prices never waited for the daily refresh.");
+            await Task.Delay(20, Ct);
+        }
+
+        Assert.False(service.ExecuteTask!.IsCompleted);
+        await service.StopAsync(Ct);
+    }
+
+    [Fact]
+    public async Task HourlyRefresh_IsNotDoneUntilTomorrowsPricesAreStored()
+    {
+        await using var provider = InMemoryServices();
+        var handler = new NordPoolHandler { Published = d => d <= DateTime.UtcNow.Date, AggregateFailures = int.MaxValue };
         var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(),
             handler.Clients(), NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
 
-        Assert.False(await service.FetchDailyRefreshAsync(Ct));
+        Assert.False(await service.FetchHourlyRefreshAsync(Ct));
 
         handler.Published = _ => true;
-        Assert.True(await service.FetchDailyRefreshAsync(Ct));
-        var requests = handler.Requests;
+        Assert.True(await service.FetchHourlyRefreshAsync(Ct));
+        var requests = handler.HourlyRequests;
 
-        Assert.True(await service.FetchDailyRefreshAsync(Ct));
-        Assert.Equal(requests, handler.Requests);
+        Assert.True(await service.FetchHourlyRefreshAsync(Ct));
+        Assert.Equal(requests, handler.HourlyRequests);
+    }
+
+    [Fact]
+    public async Task AveragesRefresh_RunsWhenTomorrowsHourlyPricesAreStored()
+    {
+        await using var provider = InMemoryServices();
+        var handler = new NordPoolHandler();
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(),
+            handler.Clients(), NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
+        Assert.True(await service.FetchHourlyRefreshAsync(Ct));
+        Assert.True(await service.AveragesRefresh()(Ct));
+
+        handler.AverageValue = 900;
+        Assert.True(await service.AveragesRefresh()(Ct));
+
+        using var scope = provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var averages = await db.StoredElectricityPrices.Where(p => p.Resolution != "HOURLY").ToListAsync(Ct);
+        Assert.NotEmpty(averages);
+        Assert.All(averages, p => Assert.Equal(0.9, p.Value));
+    }
+
+    [Fact]
+    public async Task AveragesRefresh_RetriesOnlyTheAveragesThatFailed()
+    {
+        await using var provider = InMemoryServices();
+        var handler = new NordPoolHandler { AggregateFailures = 1 };
+        var service = new ElectricityPriceFetchService(provider.GetRequiredService<IServiceScopeFactory>(),
+            handler.Clients(), NullLogger<ElectricityPriceFetchService>.Instance, NullLoggerFactory.Instance);
+        var refresh = service.AveragesRefresh();
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => refresh(Ct));
+        var requests = handler.AggregateRequests;
+
+        Assert.True(await refresh(Ct));
+        Assert.Equal(requests + 1, handler.AggregateRequests);
     }
 
     private static async Task WaitUntilAsync(ElectricityPriceFetchService service, RecordingLogger<ElectricityPriceFetchService> logger,
@@ -110,13 +169,15 @@ internal sealed class NordPoolHandler : HttpMessageHandler
 {
     public const int HoursPerDay = 4;
     private const string PerArea = """{"NO1":500,"NO2":510,"NO3":520,"NO4":530,"NO5":540}""";
-    private int _requests;
+    private int _hourlyRequests;
+    private int _aggregateRequests;
     private int _aggregateFailures;
 
     public Func<DateTime, bool> Published { get; set; } = _ => true;
-    public bool Aggregates { get; init; } = true;
     public int AggregateFailures { init => _aggregateFailures = value; }
-    public int Requests => _requests;
+    public int AverageValue { get; set; } = 500;
+    public int HourlyRequests => _hourlyRequests;
+    public int AggregateRequests => _aggregateRequests;
 
     public IHttpClientFactory Clients()
     {
@@ -127,10 +188,10 @@ internal sealed class NordPoolHandler : HttpMessageHandler
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        Interlocked.Increment(ref _requests);
         var query = System.Web.HttpUtility.ParseQueryString(request.RequestUri!.Query);
         if (query["date"] is { } date)
         {
+            Interlocked.Increment(ref _hourlyRequests);
             var day = DateTime.SpecifyKind(DateTime.ParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture), DateTimeKind.Utc);
             if (!Published(day))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
@@ -139,15 +200,15 @@ internal sealed class NordPoolHandler : HttpMessageHandler
             return Json($$"""{"currency":"NOK","multiAreaEntries":[{{string.Join(",", entries)}}],"updatedAt":"{{day:yyyy-MM-ddTHH:mm:ssZ}}"}""");
         }
 
+        Interlocked.Increment(ref _aggregateRequests);
         if (Interlocked.Decrement(ref _aggregateFailures) >= 0)
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
-        if (!Aggregates)
-            return Json("{}");
         var year = int.Parse(query["year"]!, CultureInfo.InvariantCulture);
         var today = DateTime.UtcNow.Date;
         var days = new[] { new DateTime(year, 1, 1), today, today.AddDays(1) }.Where(d => d.Year == year && Published(d)).Distinct();
         var months = new[] { new DateTime(year, 1, 1), new DateTime(today.Year, today.Month, 1) }.Where(d => d.Year == year).Distinct();
-        string Aggregate(DateTime d) => $$"""{"deliveryStart":"{{d:yyyy-MM-dd}}","deliveryEnd":"{{d:yyyy-MM-dd}}","averagePerArea":{{PerArea}}}""";
+        var perArea = $$"""{"NO1":{{AverageValue}},"NO2":{{AverageValue}},"NO3":{{AverageValue}},"NO4":{{AverageValue}},"NO5":{{AverageValue}}}""";
+        string Aggregate(DateTime d) => $$"""{"deliveryStart":"{{d:yyyy-MM-dd}}","deliveryEnd":"{{d:yyyy-MM-dd}}","averagePerArea":{{perArea}}}""";
         return Json($$"""{"currency":"NOK","multiAreaDailyAggregates":[{{string.Join(",", days.Select(Aggregate))}}],"multiAreaMonthlyAggregates":[{{string.Join(",", months.Select(Aggregate))}}],"updatedAt":"{{today:yyyy-MM-ddTHH:mm:ssZ}}"}""");
     }
 

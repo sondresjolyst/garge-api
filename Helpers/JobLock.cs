@@ -16,6 +16,7 @@ namespace garge_api.Helpers
         internal const long PriceChangeSweepKey = 0x6761726765_04;
         internal const long SensorChecksKey = 0x6761726765_05;
         internal const long ElectricityPriceFetchKey = 0x6761726765_06;
+        internal const long ElectricityAveragesFetchKey = 0x6761726765_07;
 
         // The first half of the two-key locks taken for one sensor, which Postgres keeps apart from the one-key locks.
         internal const int BatteryHealthClass = 0x67617262;

@@ -30,24 +30,33 @@ namespace garge_api.Services
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            // Hourly prices and averages come from different Nord Pool endpoints, so one failing never holds back the other.
             try
             {
-                await FetchUntilDoneAsync(FetchAllOnStartupAsync, stoppingToken);
-
-                while (!stoppingToken.IsCancellationRequested)
-                {
-                    var now = DateTime.UtcNow;
-                    var next14 = new DateTime(now.Year, now.Month, now.Day, 14, 0, 0, DateTimeKind.Utc);
-                    if (now >= next14)
-                        next14 = next14.AddDays(1);
-
-                    _logger.LogInformation("ElectricityPriceFetchService: next fetch at {Next14} UTC", next14);
-
-                    await Task.Delay(next14 - now, stoppingToken);
-                    await FetchUntilDoneAsync(FetchDailyRefreshAsync, stoppingToken);
-                }
+                await Task.WhenAll(
+                    RunDailyAsync("hourly", FetchHourlyOnStartupAsync, () => FetchHourlyRefreshAsync, stoppingToken),
+                    RunDailyAsync("averages", FetchAveragesOnStartupAsync, AveragesRefresh, stoppingToken));
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        }
+
+        private async Task RunDailyAsync(string name, Func<CancellationToken, Task<bool>> startup,
+            Func<Func<CancellationToken, Task<bool>>> refresh, CancellationToken stoppingToken)
+        {
+            await FetchUntilDoneAsync(startup, stoppingToken);
+
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                var now = DateTime.UtcNow;
+                var next14 = new DateTime(now.Year, now.Month, now.Day, 14, 0, 0, DateTimeKind.Utc);
+                if (now >= next14)
+                    next14 = next14.AddDays(1);
+
+                _logger.LogInformation("ElectricityPriceFetchService: next {Name} fetch at {Next14} UTC", name, next14);
+
+                await Task.Delay(next14 - now, stoppingToken);
+                await FetchUntilDoneAsync(refresh(), stoppingToken);
+            }
         }
 
         private async Task FetchUntilDoneAsync(Func<CancellationToken, Task<bool>> fetch, CancellationToken stoppingToken)
@@ -70,10 +79,37 @@ namespace garge_api.Services
         }
 
         /// <summary>
-        /// Fetches the prices the database lacks, unless another instance is fetching. Returns whether today's hourly
-        /// prices are stored.
+        /// Fetches today's and tomorrow's hourly prices when they are missing, unless another instance is fetching them.
+        /// Returns whether today's are stored.
         /// </summary>
-        internal async Task<bool> FetchAllOnStartupAsync(CancellationToken stoppingToken)
+        internal async Task<bool> FetchHourlyOnStartupAsync(CancellationToken stoppingToken)
+        {
+            var now = DateTime.UtcNow;
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await using var held = await JobLock.TryTakeAsync(db, JobLock.ElectricityPriceFetchKey, _logger, stoppingToken);
+            if (held == null)
+            {
+                _logger.LogInformation("ElectricityPriceFetchService: startup hourly fetch skipped, another instance is fetching");
+                return false;
+            }
+
+            var days = new List<DateTime>();
+            if (!await HasHourlyDayAsync(db, now, stoppingToken))
+                days.Add(now);
+            // Tomorrow's prices are often not published yet at startup. The daily refresh waits for them.
+            if (!await HasHourlyDayAsync(db, now.AddDays(1), stoppingToken))
+                days.Add(now.AddDays(1));
+
+            await Task.WhenAll(days.Select(d => FetchAndStoreAsync("HOURLY", d, stoppingToken)));
+            return await HasHourlyDayAsync(db, now, stoppingToken);
+        }
+
+        /// <summary>
+        /// Fetches the daily and monthly averages the database lacks, unless another instance is fetching them. Returns
+        /// whether it ran.
+        /// </summary>
+        internal async Task<bool> FetchAveragesOnStartupAsync(CancellationToken stoppingToken)
         {
             var now = DateTime.UtcNow;
             var prevYear = now.Year - 1;
@@ -81,20 +117,14 @@ namespace garge_api.Services
 
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            await using var held = await JobLock.TryTakeAsync(db, JobLock.ElectricityPriceFetchKey, _logger, stoppingToken);
+            await using var held = await JobLock.TryTakeAsync(db, JobLock.ElectricityAveragesFetchKey, _logger, stoppingToken);
             if (held == null)
             {
-                _logger.LogInformation("ElectricityPriceFetchService: startup fetch skipped, another instance is fetching");
+                _logger.LogInformation("ElectricityPriceFetchService: startup averages fetch skipped, another instance is fetching");
                 return false;
             }
 
             var fetches = new List<(string Resolution, DateTime Date)>();
-
-            if (!await HasHourlyDayAsync(db, now, stoppingToken))
-                fetches.Add(("HOURLY", now));
-            // Tomorrow's prices are often not published yet at startup. The daily refresh waits for them.
-            if (!await HasHourlyDayAsync(db, now.AddDays(1), stoppingToken))
-                fetches.Add(("HOURLY", now.AddDays(1)));
 
             if (!await HasDataForYearAsync(db, "DAILY", prevYear, stoppingToken))
                 fetches.Add(("DAILY", new DateTime(prevYear, 12, 31, 0, 0, 0, DateTimeKind.Utc)));
@@ -117,7 +147,7 @@ namespace garge_api.Services
                 _logger.LogInformation("ElectricityPriceFetchService: skipping MONTHLY {Year} — already in DB", currYear);
 
             await Task.WhenAll(fetches.Select(f => FetchAndStoreAsync(f.Resolution, f.Date, stoppingToken)));
-            return await HasHourlyDayAsync(db, now, stoppingToken);
+            return true;
         }
 
         // NordPool's date is the delivery day in Norway, which starts an hour or two before midnight UTC.
@@ -154,33 +184,66 @@ namespace garge_api.Services
         }
 
         /// <summary>
-        /// Stores tomorrow's prices and refreshes this year's averages, unless another instance is fetching. Returns
-        /// whether tomorrow's hourly prices are stored.
+        /// Stores tomorrow's hourly prices, unless they are stored or another instance is fetching them. Returns whether
+        /// tomorrow's are stored.
         /// </summary>
-        internal async Task<bool> FetchDailyRefreshAsync(CancellationToken stoppingToken)
+        internal async Task<bool> FetchHourlyRefreshAsync(CancellationToken stoppingToken)
         {
             var now = DateTime.UtcNow;
-            var currYear = now.Year;
-
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             await using var held = await JobLock.TryTakeAsync(db, JobLock.ElectricityPriceFetchKey, _logger, stoppingToken);
             if (held == null)
             {
-                _logger.LogInformation("ElectricityPriceFetchService: daily refresh skipped, another instance is fetching");
+                _logger.LogInformation("ElectricityPriceFetchService: daily hourly refresh skipped, another instance is fetching");
                 return false;
             }
 
             if (await HasHourlyDayAsync(db, now.AddDays(1), stoppingToken))
                 return true;
 
+            await FetchAndStoreAsync("HOURLY", now.AddDays(1), stoppingToken);
             if (!await HasHourlyDayAsync(db, now, stoppingToken))
                 await FetchAndStoreAsync("HOURLY", now, stoppingToken);
-            await FetchAndStoreAsync("DAILY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken);
-            await FetchAndStoreAsync("MONTHLY", new DateTime(currYear, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken);
-            // Last, so stored prices for tomorrow mean the whole refresh has run.
-            await FetchAndStoreAsync("HOURLY", now.AddDays(1), stoppingToken);
             return await HasHourlyDayAsync(db, now.AddDays(1), stoppingToken);
+        }
+
+        /// <summary>
+        /// One daily refresh of this year's daily and monthly averages. Each call fetches the averages a failed call left
+        /// out, unless another instance is fetching them, and returns whether all are refreshed.
+        /// </summary>
+        internal Func<CancellationToken, Task<bool>> AveragesRefresh()
+        {
+            var year = DateTime.UtcNow.Year;
+            var pending = new List<string> { "DAILY", "MONTHLY" };
+            return async stoppingToken =>
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                await using var held = await JobLock.TryTakeAsync(db, JobLock.ElectricityAveragesFetchKey, _logger, stoppingToken);
+                if (held == null)
+                {
+                    _logger.LogInformation("ElectricityPriceFetchService: daily averages refresh skipped, another instance is fetching");
+                    return false;
+                }
+
+                Exception? failed = null;
+                foreach (var resolution in pending.ToList())
+                {
+                    try
+                    {
+                        await FetchAndStoreAsync(resolution, new DateTime(year, 12, 31, 0, 0, 0, DateTimeKind.Utc), stoppingToken);
+                        pending.Remove(resolution);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+                    {
+                        failed ??= ex;
+                    }
+                }
+                if (failed != null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
+                return true;
+            };
         }
 
         private async Task FetchAndStoreAsync(string resolution, DateTime date, CancellationToken stoppingToken)
